@@ -25,6 +25,13 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm test
+      - name: npm test
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee test.log || {
+            text=$(grep -aA25 -E '^\s*(✖|not ok)|error TS' test.log | tail -c 3500)
+            text=${text//'%'/'%25'}; echo "::error title=Tests::${text//$'\n'/'%0A'}"; exit 1
+          }
         env:
           AGENT_TEST_DATABASE: postgres://agent:ci@127.0.0.1:5432/agent_test
