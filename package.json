@@ -1,0 +1,29 @@
+{
+  "name": "ai-dlc",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --experimental-test-isolation=none --test dist/test/*.test.js",
+    "start": "node dist/src/main.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "10.4.21",
+    "@nestjs/core": "10.4.21",
+    "@nestjs/platform-express": "10.4.21",
+    "pg": "8.16.3",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "yaml": "2.8.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.3",
+    "@types/pg": "8.15.6",
+    "typescript": "5.9.3"
+  }
+}

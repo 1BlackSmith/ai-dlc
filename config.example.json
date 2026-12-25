@@ -1,0 +1,15 @@
+{
+  "board": {
+    "id": 10,
+    "spaceId": 1,
+    "columns": { "ready": 11, "work": 12, "review": 13, "test": 14, "deploy": 15, "done": 16 }
+  },
+  "actorId": 100,
+  "authorizedUserIds": [101],
+  "projectId": 123,
+  "target": "main",
+  "checksImage": "node:22-bookworm-slim@sha256:8833056542b4e17c27154beeabbc27c3e14ddfe3fb9183f43b3adf7eb0462923",
+  "setupCommands": [],
+  "requiredChecks": [],
+  "deployment": { "environment": "production", "job": "deploy", "url": "https://app.example.com/" }
+}

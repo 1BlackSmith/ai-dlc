@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+config.json
+.runtime/
+# Installation-specific, contains internal project identifiers
+deploy/configure-*.mjs

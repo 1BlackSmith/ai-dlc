@@ -1,0 +1,160 @@
+import { readFile } from 'node:fs/promises';
+import { Pool, type PoolClient } from 'pg';
+import type { Run } from './domain.js';
+
+export interface Job { id: string; run_id: string; generation: number; attempts: number }
+export interface Notice {
+  message?: string;
+  move?: { from: number; to: number; movedAt?: string | null; stage: Run['stage'] };
+}
+export interface Outbox { id: string; run_id: string; event_key: string; payload: Notice; attempts: number }
+
+export class Store {
+  readonly pool: Pool;
+  private leader?: PoolClient;
+
+  constructor(database: string) {
+    this.pool = new Pool({ connectionString: database, max: 8, connectionTimeoutMillis: 5000 });
+    this.pool.on('error', () => console.error(JSON.stringify({ event: 'database_idle_error' })));
+  }
+
+  async open() {
+    const client = await this.pool.connect();
+    try {
+      const result = await client.query('SELECT pg_try_advisory_lock(20260101, 1) AS ok');
+      if (!result.rows[0]?.ok) throw new Error('Another supervisor is already running');
+      await client.query(await readFile('migrations/001.sql', 'utf8'));
+      client.on('error', () => {
+        // Never retain worker permissions after losing the singleton lock connection.
+        process.kill(process.pid, 'SIGTERM');
+      });
+      this.leader = client;
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+  }
+
+  async close() {
+    this.leader?.release(true);
+    await this.pool.end();
+  }
+
+  async tx<T>(fn: (client: PoolClient) => Promise<T>) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const value = await fn(client);
+      await client.query('COMMIT');
+      return value;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async installedAt(): Promise<Date> {
+    return (await this.pool.query('SELECT installed_at FROM agent_installation')).rows[0]?.installed_at;
+  }
+
+  async active(): Promise<Run[]> {
+    return (await this.pool.query("SELECT state FROM agent_runs WHERE state->>'stage' NOT IN ('closed','cancelled')"))
+      .rows.map((row) => row.state);
+  }
+
+  async latest(card: number): Promise<Run | undefined> {
+    return (await this.pool.query('SELECT state FROM agent_runs WHERE card_id=$1 ORDER BY updated_at DESC LIMIT 1', [card]))
+      .rows[0]?.state;
+  }
+
+  async get(id: string, client: PoolClient | Pool = this.pool): Promise<Run | undefined> {
+    return (await client.query('SELECT state FROM agent_runs WHERE id=$1', [id])).rows[0]?.state;
+  }
+
+  async command(client: PoolClient, id: number, card: number) {
+    const result = await client.query('INSERT INTO agent_commands (comment_id, card_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [id, card]);
+    return result.rowCount === 1;
+  }
+
+  async insert(client: PoolClient, run: Run) {
+    const result = await client.query('INSERT INTO agent_runs (id,card_id,state) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [run.id, run.cardId, run]);
+    if (result.rowCount === 1) await client.query('INSERT INTO agent_events (run_id, stage) VALUES ($1,$2)', [run.id, run.stage]);
+    return result.rowCount === 1;
+  }
+
+  async write(client: PoolClient, previous: Run, current: Run) {
+    const value = { ...current, version: previous.version + 1 };
+    const result = await client.query(
+      "UPDATE agent_runs SET state=$2, updated_at=now() WHERE id=$1 AND (state->>'version')::integer=$3",
+      [previous.id, value, previous.version]);
+    if (result.rowCount !== 1) throw new Error('Concurrent card update; re-read current state');
+    if (previous.stage !== value.stage) {
+      await client.query('INSERT INTO agent_events (run_id, stage) VALUES ($1,$2)', [value.id, value.stage]);
+    }
+    return value;
+  }
+
+  async enqueue(client: PoolClient, run: Run, key: string) {
+    await client.query('INSERT INTO agent_jobs (run_id,job_key) VALUES ($1,$2) ON CONFLICT DO NOTHING', [run.id, run.id + ':' + key]);
+  }
+
+  async claim(): Promise<Job | undefined> {
+    const { rows } = await this.pool.query(`
+      WITH candidate AS (
+        SELECT id FROM agent_jobs WHERE status='pending' AND available_at <= now()
+        ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
+      )
+      UPDATE agent_jobs j
+      SET status='running', attempts=attempts+1, generation=generation+1, lease_until=now()+interval '90 seconds'
+      FROM candidate c WHERE j.id=c.id RETURNING j.id,j.run_id,j.generation,j.attempts`);
+    return rows[0];
+  }
+
+  async fence(job: Job, client: PoolClient | Pool = this.pool) {
+    const result = await client.query(
+      "UPDATE agent_jobs SET lease_until=now()+interval '90 seconds' WHERE id=$1 AND generation=$2 AND status='running' AND lease_until>now()",
+      [job.id, job.generation]);
+    if (result.rowCount !== 1) throw new Error('Worker lease lost');
+  }
+
+  async finish(job: Job, retryMs?: number) {
+    await this.pool.query(
+      "UPDATE agent_jobs SET status=$3, available_at=now()+$4*interval '1 millisecond', lease_until=NULL WHERE id=$1 AND generation=$2 AND status='running'",
+      [job.id, job.generation, retryMs === undefined ? 'done' : 'pending', retryMs ?? 0]);
+  }
+
+  async recover() {
+    await this.pool.query("UPDATE agent_jobs SET status='pending', lease_until=NULL WHERE status='running'");
+  }
+
+  async invalidate(client: PoolClient, runId: string) {
+    await client.query("UPDATE agent_jobs SET status='done',generation=generation+1,lease_until=NULL WHERE run_id=$1 AND status<>'done'", [runId]);
+  }
+
+  async notify(client: PoolClient, run: Run, name: string, notice: Notice) {
+    await client.query('INSERT INTO agent_outbox (run_id,event_key,payload) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+      [run.id, run.id.slice(0, 8) + '-' + name, notice]);
+  }
+
+  async hasPendingMove(runId: string, stage?: Run['stage']) {
+    const result = await this.pool.query(
+      "SELECT 1 FROM agent_outbox WHERE run_id=$1 AND NOT done AND payload ? 'move' AND ($2::text IS NULL OR payload->'move'->>'stage'=$2) LIMIT 1", [runId, stage ?? null]);
+    return result.rowCount === 1;
+  }
+
+  async notices(): Promise<Outbox[]> {
+    const { rows } = await this.pool.query(`
+      SELECT a.* FROM agent_outbox a WHERE NOT a.done AND a.available_at<=now()
+      AND NOT EXISTS (SELECT 1 FROM agent_outbox b WHERE b.run_id=a.run_id AND b.id<a.id AND NOT b.done)
+      ORDER BY a.id LIMIT 20`);
+    return rows;
+  }
+
+  async finishNotice(item: Outbox, retryMs?: number) {
+    await this.pool.query("UPDATE agent_outbox SET done=$2, attempts=attempts+1, available_at=now()+$3*interval '1 millisecond' WHERE id=$1",
+      [item.id, retryMs === undefined, retryMs ?? 0]);
+  }
+
+}

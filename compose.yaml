@@ -1,0 +1,45 @@
+name: ${COMPOSE_PROJECT_NAME:-ai-dlc}
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_DB: ${POSTGRES_DB:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in the private environment file}
+    ports: ["127.0.0.1:54391:5432"]
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  proxy:
+    image: node:22-bookworm-slim@sha256:8833056542b4e17c27154beeabbc27c3e14ddfe3fb9183f43b3adf7eb0462923
+    container_name: ${AGENT_NAMESPACE:-ai-dlc}-proxy
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: node
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    pids_limit: 64
+    command: ["node", "/app/proxy.cjs"]
+    ports: ["127.0.0.1:53128:3128"]
+    volumes:
+      - ./worker/proxy.cjs:/app/proxy.cjs:ro
+    networks:
+      worker:
+        aliases: [${AGENT_NAMESPACE:-ai-dlc}-proxy]
+      egress: {}
+
+networks:
+  worker:
+    name: ${AGENT_NAMESPACE:-ai-dlc}
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  egress: {}
+volumes:
+  postgres: {}

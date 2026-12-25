@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { ApiError, GitLab, Kaiten, type MergeRequest } from '../src/api.js';
+import { board, columns, configureBoard, type Config } from '../src/config.js';
+import { revision, type Card, type Comment, type Run } from '../src/domain.js';
+import { Orchestrator } from '../src/orchestrator.js';
+import { Runtime } from '../src/runtime.js';
+import { Store } from '../src/store.js';
+
+configureBoard({ id: 10, spaceId: 1, columns: { ready: 11, work: 12, review: 13, test: 14, deploy: 15, done: 16 } });
+const database = process.env.AGENT_TEST_DATABASE;
+if (database && new URL(database).pathname !== '/agent_test') {
+  throw new Error('Integration tests require a separate agent_test database');
+}
+const auth = { actorId: 92, authorized: new Set([92]), allowSharedKaitenActor: true };
+const sha = 'a'.repeat(40);
+const mergeSha = 'b'.repeat(40);
+const example: Card = { id: 99, board_id: board.id, column_id: columns.ready, lane_id: 1, condition: 1,
+  title: 'Добавить проверку', blocked: false, responsible_id: 92, last_moved_at: '2026-12-24T12:00:00Z' };
+const url = 'https://gitlab.example/team/project/-/merge_requests/1';
+
+test('PostgreSQL fences an old worker and deduplicates runs, jobs, commands and notifications', { skip: !database }, async () => {
+  const store = new Store(database!);
+  await store.open();
+  try {
+    const run: Run = { id: randomUUID(), cardId: 555, stage: 'queued', mode: 'auto', revision: '1', authorizedBy: 95, context: '',
+      version: 0, branch: 'ai/kaiten-555-test', counts: { executions: 0, ci: 0, review: 0, usd: 0 }, kind: 'initial' };
+    await store.pool.query('TRUNCATE agent_runs, agent_commands RESTART IDENTITY CASCADE');
+    const inserted = await Promise.all(Array.from({ length: 10 }, () => store.tx((db) => store.insert(db, run))));
+    assert.equal(inserted.filter(Boolean).length, 1);
+    await Promise.all(Array.from({ length: 10 }, () => store.tx(async (db) => {
+      await store.command(db, 44, run.cardId);
+      await store.enqueue(db, run, 'initial');
+      await store.notify(db, run, 'start', { message: 'start' });
+    })));
+    assert.equal((await store.notices()).length, 1);
+    assert.equal((await store.pool.query('SELECT comment_id FROM agent_commands')).rowCount, 1);
+    const claims = await Promise.all(Array.from({ length: 8 }, () => store.claim()));
+    const jobs = claims.filter((job) => job !== undefined);
+    assert.equal(jobs.length, 1);
+    const original = jobs[0]!;
+    await store.fence(original);
+    await store.recover();
+    const newJob = (await store.claim())!;
+    assert.equal(newJob.id, original.id);
+    assert.equal(newJob.generation, original.generation + 1);
+    await assert.rejects(store.fence(original), /lease lost/);
+    await store.finish(newJob);
+    assert.equal(await store.claim(), undefined);
+  } finally {
+    await store.close();
+  }
+});
+
+test('auto mode merges, deploys, accepts rework in the same session and closes on archive', { skip: !database }, async () => {
+  const config = { ...auth, databaseUrl: database!, kaitenUrl: 'https://example.kaiten.ru/api/latest',
+    gitlabUrl: 'https://gitlab.example', target: 'main', projectId: 1, maxRunUsd: 10, maxExecutionUsd: 2, maxExecutions: 5,
+    maxCiFixes: 2, maxReviewFixes: 3, ciTimeoutMs: 10000, checks: [], setup: [],
+    deployment: { environment: 'production', job: 'deploy', url: 'https://app.example/' },
+  } as unknown as Config;
+  const store = new Store(database!);
+  await store.open();
+  try {
+    await store.pool.query('TRUNCATE agent_runs, agent_commands RESTART IDENTITY CASCADE');
+    let card = { ...example };
+    let created: MergeRequest | undefined;
+    let comments: Comment[] = [];
+    let pushes = 0;
+    let stageReady = false;
+    let siteReady = false;
+    let accepted = 0;
+    let moves = 0;
+    const place = (column_id: number) => {
+      moves++;
+      card = { ...card, column_id, column_changed_at: 'c' + moves, last_moved_at: 'm' + moves };
+      return card;
+    };
+    const sessions: string[] = [];
+    const post = (text: string, author = 92, id = comments.length + 1) => {
+      comments = [...comments, { id, text, author_id: author, created: new Date().toISOString() }];
+    };
+    const kaiten = Object.assign(new Kaiten(config), {
+      list: async () => card.condition === 1 ? [card] : [], card: async () => card, checklist: async () => '[]', comments: async () => comments,
+      move: async (_id: number, _current: Card, column_id: number) => place(column_id),
+      post: async (_id: number, text: string) => { post(text, 92); return comments.at(-1); },
+    });
+    const gitlab = Object.assign(new GitLab(config), {
+      findMr: async (source: string) => created?.source_branch === source ? [created] : [],
+      createMr: async (source: string, _title: string, description: string) => {
+        created = { iid: (created?.iid ?? 0) + 1, detailed_merge_status: 'mergeable', state: 'opened', source_branch: source, target_branch: 'main', source_project_id: 1,
+          target_project_id: 1, web_url: url, description, sha };
+        return created;
+      },
+      mr: async () => created!,
+      accept: async (_iid: number, actual: string) => {
+        assert.equal(actual, sha);
+        accepted++;
+        created = { ...created!, state: 'merged', merge_commit_sha: mergeSha };
+        return created;
+      },
+      mrPipeline: async () => ({ id: 22, sha, status: 'success', ref: created?.source_branch }),
+      releasePipeline: async () => ({ id: 50, sha: mergeSha, status: 'running', ref: 'main' }),
+      jobs: async () => [
+        { id: 51, name: 'deploy', status: stageReady ? 'success' : 'manual', stage: 'deploy' },
+      ],
+      targetBranch: async () => ({ name: 'main', protected: true, commit: { id: mergeSha } }),
+      assertDeployJob: async (actual: string) => assert.equal(actual, mergeSha),
+      play: async (id: number) => { assert.equal(id, 51); stageReady = true; },
+      deployments: async () => [{ status: 'success', sha: mergeSha, environment: { name: 'production' }, deployable: { id: 51 } }],
+    });
+    const runtime = Object.assign(new Runtime({ ...config, data: '/tmp' }), {
+      initialize: async () => 'c'.repeat(40),
+      checks: async () => assert.fail('tests run only in the GitLab pipeline'),
+      reachable: async () => siteReady,
+      develop: async (run: Run) => {
+        sessions.push(run.id);
+        return sessions.length === 1
+          ? { outcome: 'needs_clarification', summary: 'Вопрос', questions: ['Какой сценарий?'], usd: 0.1 }
+          : { outcome: 'implemented', summary: run.feedback, usd: 0.2 };
+      },
+      prepareCommit: async () => sha,
+      remoteHead: async (run: Run) => pushes && !run.branch.endsWith('-r2') ? sha : undefined,
+      push: async () => {
+        if (pushes) return;
+        pushes++;
+        throw new ApiError('GitLab', 503);
+      },
+    });
+    const app = new Orchestrator(config, { store, kaiten, gitlab, runtime });
+    app['installedAt'] = new Date(Date.now() - 1000);
+    app['project'] = { id: 1, http_url_to_repo: 'https://gitlab.example/team/project.git', web_url: url, archived: false };
+    app['running'] = true;
+    const stage = async () => (await store.latest(card.id))?.stage;
+    const flush = async () => { for (let i = 0; i < 8; i++) await app['drainOutbox'](); };
+    const process = async () => app['processJob']((await store.claim())!, new AbortController());
+    post('/ai start auto', 777);
+    await app['scan']();
+    assert.equal(await stage(), undefined);
+    post('/ai start auto');
+    await app['scan']();
+    await flush();
+    await app['scan']();
+    await app['scan']();
+    await process();
+    await flush();
+    assert.equal(await stage(), 'clarification');
+    assert.equal(await store.claim(), undefined);
+    assert.equal(card.column_id, columns.work);
+    await app['scan']();
+    assert.equal(await stage(), 'clarification');
+    post('Сценарий с повторным запросом.');
+    await app['scan']();
+    await process();
+    assert.equal((await store.latest(card.id))?.pendingSha, sha);
+    await store.pool.query("UPDATE agent_jobs SET available_at=now() WHERE status='pending'");
+    await process();
+    await flush();
+    assert.equal(await stage(), 'review');
+    assert.equal(pushes, 1);
+    assert.equal(new Set(sessions).size, 1);
+    assert.equal(sessions.length, 2);
+    await app['scan']();
+    await flush();
+    assert.equal(card.column_id, columns.test);
+    await app['scan']();
+    assert.equal(await stage(), 'merge');
+    assert.equal(stageReady, false);
+    await app['scan']();
+    assert.equal(accepted, 1);
+    await app['scan']();
+    await flush();
+    assert.equal(card.column_id, columns.deploy);
+    await app['scan']();
+    assert.equal(stageReady, true);
+    await app['scan']();
+    assert.equal(await stage(), 'deploy', 'the site must answer before the card is done');
+    siteReady = true;
+    await app['scan']();
+    await flush();
+    assert.equal(await stage(), 'done');
+    assert.equal(card.column_id, columns.done);
+    assert.equal(accepted, 1);
+    assert.ok(comments.some((entry) => entry.text.includes('проверка в production')));
+
+    post('Добавь пустой ввод.');
+    await app['scan']();
+    await flush();
+    assert.equal(await stage(), 'done');
+    place(columns.work);
+    await app['scan']();
+    await flush();
+    const second = (await store.latest(card.id))!;
+    assert.equal(second.round, 2);
+    assert.match(second.feedback ?? '', /пустой ввод/);
+    await process();
+    await flush();
+    const reopened = (await store.latest(card.id))!;
+    assert.equal(reopened.stage, 'review');
+    assert.equal(reopened.mr?.iid, 2);
+    assert.ok(reopened.branch.endsWith('-r2'));
+    assert.equal(sessions.length, 3);
+    assert.equal(new Set(sessions).size, 1);
+    assert.equal((await store.pool.query('SELECT * FROM agent_executions')).rowCount, 3);
+    card = { ...card, condition: 2 };
+    await app['scan']();
+    assert.equal(await stage(), 'closed');
+    assert.equal((await store.active()).length, 0);
+  } finally {
+    await store.close();
+  }
+});
+
+test('HITL merges only after the developer moves the card to deployment', async () => {
+  const run = { id: randomUUID(), cardId: 99, stage: 'merge', mode: 'hitl', head: sha, pipeline: 22, mr: { iid: 1, url },
+    revision: revision(example, '[]') } as Run;
+  const mr = { iid: 1, state: 'opened', detailed_merge_status: 'mergeable' } as MergeRequest;
+  let live: Card = { ...example, column_id: columns.test };
+  let accepted = 0;
+  const config = { ...auth, databaseUrl: 'postgres://unused', kaitenUrl: '', gitlabUrl: '', data: '/tmp' } as unknown as Config;
+  const app = new Orchestrator(config, {
+    kaiten: Object.assign(new Kaiten(config), { card: async () => live, checklist: async () => '[]' }),
+    gitlab: Object.assign(new GitLab(config), {
+      mrPipeline: async () => ({ id: 22, sha, status: 'success', ref: 'x' }), accept: async () => { accepted++; return mr; },
+    }),
+  });
+  await app['merge'](run, live, mr);
+  assert.equal(accepted, 0);
+  live = { ...live, column_id: columns.deploy };
+  await app['merge'](run, live, mr);
+  assert.equal(accepted, 1);
+  await app.store.pool.end();
+});
