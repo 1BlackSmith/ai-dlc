@@ -273,7 +273,10 @@ test('plain comments are answered at any stage and move, edit and drive the card
         if (failures-- > 0) throw new ApiError('Kaiten', 503);
         return (card = { ...card, ...fields });
       },
-      attach: async (_card: Card, name: string) => { attached.push(name); },
+      attach: async (_card: Card, comment: Comment, name: string) => {
+        assert.match(comment.text, /-reply/);
+        attached.push(name);
+      },
       post: async (_id: number, text: string) => { say(text); return comments.at(-1); },
     });
     const runtime = Object.assign(new Runtime({ ...config, data: '/tmp' }), {
@@ -301,9 +304,15 @@ test('plain comments are answered at any stage and move, edit and drive the card
     const run = async () => (await store.latest(card.id))!;
 
     // A card in the backlog without a run still gets an answer and a file.
-    assert.match(await ask('Покажи отчёт', { reply: 'Проверено 18 вопросов', files: ['отчёт.xlsx'] }), /18 вопросов[^]*отчёт\.xlsx/);
+    assert.match(await ask('Покажи отчёт', { reply: 'Проверено 18 вопросов', files: ['отчёт.xlsx'] }), /18 вопросов/);
     assert.deepEqual(attached, ['отчёт.xlsx']);
     assert.equal(await store.latest(card.id), undefined);
+
+    // Kaiten rejects comments over 4096 characters.
+    const long = comments.length;
+    await ask('Подробно', { reply: 'Строка отчёта.\n'.repeat(500) });
+    assert.equal(comments.slice(long + 1).length, 2);
+    assert.ok(comments.every((item) => item.text.length <= 4096));
 
     failures = 1;
     assert.match(await ask('Срок до пятницы', act('due_date', '2026-12-26')), /26\.12\.2026/);

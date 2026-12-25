@@ -33,6 +33,7 @@ export interface CardFile { id: number | string; name: string; url: string; type
 
 export interface Comment {
   id: number;
+  uid?: string;
   author_id: number;
   text: string;
   created: string;
@@ -228,6 +229,19 @@ export function commentAllowed(
       value.id <= cursor || !config.authorized.has(value.author_id) || typeof value.text !== 'string') return false;
   if (value.author_id !== config.actorId) return true;
   return config.allowSharedKaitenActor === true && !byAgent(value.text);
+}
+
+/** Kaiten accepts at most 4096 characters per comment. Long text is split between paragraphs or lines. */
+export function commentParts(text: string, limit = 3900): string[] {
+  const parts: string[] = [];
+  let rest = text.trim();
+  while (rest.length > limit) {
+    const head = rest.slice(0, limit);
+    const cut = [head.lastIndexOf('\n\n'), head.lastIndexOf('\n'), head.lastIndexOf(' ')].find((index) => index > limit / 2) ?? limit;
+    parts.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  return [...parts, rest];
 }
 
 export const byAgent = (text: string) => /\[ai:[a-f0-9]{8}-[a-z0-9-]+\]\s*$/i.test(text);

@@ -115,16 +115,17 @@ export class Kaiten {
   }
 
   /** Restricted files open only through a short-lived signed address, never through a public link. */
-  attach(card: Card, name: string, content: Uint8Array<ArrayBuffer>) {
-    if (!card.uid) throw new Error('Kaiten не вернул UID карточки');
+  attach(card: Card, comment: Comment, name: string, content: Uint8Array<ArrayBuffer>) {
+    if (!card.uid || !comment.uid) throw new Error('Kaiten не вернул UID комментария');
     const form = new FormData();
     form.append('file', new Blob([content]), name);
-    return this.call('/cards/' + card.uid + '/files', 'POST', form);
+    return this.call('/cards/' + card.uid + '/comments/' + comment.uid + '/files', 'POST', form);
   }
 
   async download(card: Card, file: CardFile, maxBytes: number): Promise<Uint8Array> {
-    const address = file.type === 11
-      ? (await this.call<{ url: string }>('/cards/' + card.uid + '/files/' + file.id)).url : file.url;
+    // A restricted file belongs to the card or to one of its comments; its API path says which.
+    const path = /^\/api\/(?:v1|latest)(\/cards\/[\w/-]+)$/.exec(file.url)?.[1] ?? '/cards/' + card.uid + '/files/' + file.id;
+    const address = file.type === 11 ? (await this.call<{ url: string }>(path)).url : file.url;
     if (new URL(address).protocol !== 'https:') throw new Error('Вложение доступно не по HTTPS');
     const response = await fetch(address, { signal: AbortSignal.timeout(120000) });
     if (!response.ok || !response.body) throw new ApiError('Kaiten files', response.status);

@@ -6,7 +6,7 @@ import { confirmed, type Action, type Answer, type Chat } from './chat.js';
 import { board, columns, type Config } from './config.js';
 import {
   limitsText,
-  afterPublish, allowedAt, allowedStart, assigned, awaitedColumn, byAgent, command, commentAllowed, logExcerpt, mine, nextRound, onBoard, redact, returned,
+  afterPublish, allowedAt, allowedStart, assigned, awaitedColumn, byAgent, command, commentAllowed, commentParts, logExcerpt, mine, nextRound, onBoard, redact, returned,
   revision, terminal, transition, workColumn,
   type Card, type Command, type Comment, type Kind, type Run, type Stage,
 } from './domain.js';
@@ -65,6 +65,7 @@ export class Orchestrator {
     try {
       this.installedAt = await this.store.installedAt();
       this.chatSince = await this.store.chatSince();
+      this.limits = await this.store.lastLimits();
       await this.runtime.assertAvailable();
       await this.runtime.recover();
       await this.store.recover();
@@ -448,39 +449,51 @@ export class Orchestrator {
       item.name + ':\n' + logExcerpt(await this.gitlab.trace(item.id), 4000)))).join('\n');
   }
 
-  /** Runs the chosen actions, attaches files and only then posts the reply with the real results. */
+  /** Runs the chosen actions, posts the reply with their real results and attaches files to that comment. */
   private async deliver(chat: Chat) {
     const answer = chat.result!;
-    const steps = [
-      ...answer.actions.map((action) => () => this.act(chat, action)),
-      ...answer.files.map((name) => async () => {
-        const bytes = await this.runtime.product(chat.id, name);
-        await this.kaiten.attach(await this.kaiten.card(Number(chat.card_id)), name, bytes);
-        return '✓ Файл «' + name + '» приложен к карточке.';
-      }),
-    ];
     const notes = [...chat.notes];
-    for (let index = chat.applied; index < steps.length; index++) {
+    const step = async (index: number, run: () => Promise<string | undefined>) => {
+      if (index < chat.applied) return;
       try {
-        notes.push(await steps[index]!());
+        const note = await run();
+        if (note) notes.push(note);
       } catch (error) {
         if ((transient(error) || error instanceof Conflict) && chat.attempts < 5) throw error;
         notes.push('✗ Не получилось: ' + message(error));
       }
       chat.applied = index + 1;
-      chat.notes = notes;
-      await this.store.saveChat(chat.id, { applied: index + 1, notes });
+      await this.store.saveChat(chat.id, { applied: chat.applied, notes });
+    };
+    const count = answer.actions.length;
+    for (const [index, action] of answer.actions.entries()) await step(index, () => this.act(chat, action));
+    const text = [redact(answer.reply, 8000), notes.slice(0, count).join('\n')].filter((part) => part.trim()).join('\n\n');
+    const comment = await this.reply(chat, 'reply', text || (answer.files.length ? 'Файлы во вложении.' : 'Готово.'));
+    for (const [index, name] of answer.files.entries()) {
+      await step(count + index, async () => {
+        if (!comment) return undefined;
+        await this.kaiten.attach(await this.kaiten.card(Number(chat.card_id)), comment, name, await this.runtime.product(chat.id, name));
+        return undefined;
+      });
     }
-    const text = [redact(answer.reply, 8000), notes.join('\n')].filter((part) => part.trim()).join('\n\n');
-    await this.reply(chat, 'reply', text || 'Готово.');
+    const failed = notes.slice(count);
+    if (failed.length) await this.reply(chat, 'files', 'Не все файлы удалось приложить.\n' + failed.join('\n'));
     await this.finishChat(chat);
   }
 
-  private async reply(chat: Chat, kind: string, text: string) {
+  /** Posts a reply once, in several comments if it is long, and returns the last one. */
+  private async reply(chat: Chat, kind: string, text: string): Promise<Comment | undefined> {
     const card = await this.kaiten.card(Number(chat.card_id));
-    const marker = '[ai:' + chat.id.slice(0, 8) + '-' + kind + ']';
-    if (card.board_id !== board.id || (await this.kaiten.comments(card.id)).some((item) => !item.deleted && item.text.includes(marker))) return;
-    await this.kaiten.post(card.id, text + '\n\n' + marker);
+    if (card.board_id !== board.id) return undefined;
+    const comments = await this.kaiten.comments(card.id);
+    const parts = commentParts(text);
+    let last: Comment | undefined;
+    for (const [index, part] of parts.entries()) {
+      const marker = '[ai:' + chat.id.slice(0, 8) + '-' + kind + (index ? '-' + (index + 1) : '') + ']';
+      last = comments.find((item) => item.author_id === this.config.actorId && !item.deleted && item.text.includes(marker)) ??
+        await this.kaiten.post(card.id, part + '\n\n' + marker);
+    }
+    return last;
   }
 
   private async finishChat(chat: Chat) {

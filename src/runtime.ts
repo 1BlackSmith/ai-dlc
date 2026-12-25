@@ -420,9 +420,11 @@ export class Runtime {
 
   async product(id: string, name: string): Promise<Uint8Array<ArrayBuffer>> {
     if (!safeFile(name)) throw new Error('Недопустимое имя файла');
-    const path = join(this.outbox(id), name);
-    const info = await lstat(path);
-    if (!info.isFile() || !info.size || info.size > 20 * 1024 * 1024) throw new Error('Файл пустой, слишком большой или не создан');
+    const missing = (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; return undefined; };
+    let path = join(this.outbox(id), name);
+    if (!await lstat(path).catch(missing)) path = join(this.folder(id, 'workspace'), 'files', name);
+    const info = await lstat(path).catch(missing);
+    if (!info?.isFile() || !info.size || info.size > 20 * 1024 * 1024) throw new Error('файл «' + name + '» пустой, слишком большой или не создан');
     const bytes = await readFile(path);
     if (rawSecret.test(bytes.toString('latin1'))) throw new Error('Файл похож на содержащий секреты');
     return new Uint8Array(bytes);

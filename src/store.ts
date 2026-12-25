@@ -192,6 +192,12 @@ export class Store {
     return (await this.pool.query('SELECT * FROM agent_chats WHERE id=$1', [id])).rows[0];
   }
 
+  /** The remaining subscription limits as of the last answer. */
+  async lastLimits(): Promise<Run['limits']> {
+    return (await this.pool.query(`SELECT result->'limits' AS limits FROM agent_chats
+      WHERE jsonb_array_length(COALESCE(result->'limits','[]'))>0 ORDER BY comment_id DESC LIMIT 1`)).rows[0]?.limits;
+  }
+
   async readyChats(): Promise<Chat[]> {
     return (await this.pool.query("SELECT * FROM agent_chats WHERE status='ready' AND available_at<=now() ORDER BY comment_id")).rows;
   }
