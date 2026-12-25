@@ -55,7 +55,7 @@ test('PostgreSQL fences an old worker and deduplicates runs, jobs, commands and 
 
 test('auto mode merges, deploys, accepts rework in the same session and closes on archive', { skip: !database }, async () => {
   const config = { ...auth, databaseUrl: database!, kaitenUrl: 'https://example.kaiten.ru/api/latest',
-    gitlabUrl: 'https://gitlab.example', target: 'main', projectId: 1, maxRunUsd: 10, maxExecutionUsd: 2, maxExecutions: 5,
+    gitlabUrl: 'https://gitlab.example', target: 'main', projectId: 1, timeZone: 'UTC',
     maxCiFixes: 2, maxReviewFixes: 3, ciTimeoutMs: 10000, checks: [], setup: [],
     deployment: { environment: 'production', job: 'deploy', url: 'https://app.example/' },
   } as unknown as Config;

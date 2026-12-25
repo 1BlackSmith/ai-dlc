@@ -42,12 +42,9 @@ export interface Config {
   model?: string;
   pollMs: number;
   timeoutMs: number;
-  maxTurns: number;
-  maxExecutions: number;
   maxCiFixes: number;
   maxReviewFixes: number;
-  maxExecutionUsd: number;
-  maxRunUsd: number;
+  timeZone: string;
   ciTimeoutMs: number;
   port: number;
 }
@@ -116,7 +113,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (job === verifyJob) throw new Error('Deployment and verification must be different CI jobs');
     deployment = { environment, job, verifyJob, url };
   }
-  const maxExecutionUsd = integer(config.maxExecutionUsd ?? 5, 'maxExecutionUsd', 1, 50);
   return {
     databaseUrl: string(env.DATABASE_URL, 'DATABASE_URL'),
     kaitenUrl: https(env.KAITEN_BASE_URL, 'KAITEN_BASE_URL'),
@@ -137,12 +133,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     model: env.CLAUDE_MODEL,
     pollMs: integer(config.pollSeconds ?? 30, 'pollSeconds', 10, 300) * 1000,
     timeoutMs: integer(config.executionMinutes ?? 30, 'executionMinutes', 1, 60) * 60000,
-    maxTurns: integer(config.maxTurns ?? 50, 'maxTurns', 1, 100),
-    maxExecutions: integer(config.maxExecutions ?? 8, 'maxExecutions', 1, 20),
     maxCiFixes: integer(config.maxCiFixes ?? 2, 'maxCiFixes', 0, 5),
     maxReviewFixes: integer(config.maxReviewFixes ?? 3, 'maxReviewFixes', 0, 5),
-    maxExecutionUsd,
-    maxRunUsd: integer(config.maxRunUsd ?? 15, 'maxRunUsd', maxExecutionUsd, 100),
+    timeZone: new Intl.DateTimeFormat('ru', { timeZone: config.timeZone ?? 'UTC' }).resolvedOptions().timeZone,
     ciTimeoutMs: integer(config.ciStartupMinutes ?? 15, 'ciStartupMinutes', 1, 60) * 60000,
     port: integer(Number(env.PORT ?? 3390), 'PORT', 1024, 65535),
   };

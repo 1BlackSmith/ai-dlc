@@ -48,7 +48,8 @@ export interface Run {
   cursor?: number;
   questionAt?: number;
   sessionStarted?: boolean;
-  execution?: { number: number; budget: number };
+  execution?: { number: number };
+  limits?: Limit[];
   workspaceReady?: boolean;
   initialChecks?: 'passed' | 'failed';
   agentResult?: { summary: string; checked?: boolean };
@@ -69,9 +70,20 @@ export interface Run {
   workSince?: string;
   remarks?: string;
   round?: number;
-  roundStart?: { executions: number; usd: number };
   resumeStage?: Stage;
   error?: string;
+}
+
+/** A usage window of the Claude subscription, as the CLI reports it. */
+export interface Limit { window: string; used: number; resetsAt: number }
+
+const windows: Record<string, string> = { five_hour: '5 часов', seven_day: 'неделя' };
+
+export function limitsText(limits: Limit[] | undefined, timeZone: string): string {
+  if (!limits?.length) return '';
+  const date = new Intl.DateTimeFormat('ru', { timeZone, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+  return '\nОстаток лимитов Claude: ' + limits.map(({ window, used, resetsAt }) =>
+    (windows[window] ?? window) + ' ' + Math.max(0, Math.round((1 - used) * 100)) + '% (обновится ' + date.format(resetsAt * 1000) + ')').join(', ') + '.';
 }
 
 export const terminal = (stage: Stage) => stage === 'closed' || stage === 'cancelled';
@@ -154,7 +166,6 @@ export function nextRound(run: Run, fresh: boolean, note?: string): Run {
     feedback: redact([run.remarks, note].filter(Boolean).join('\n') ||
       'Карточку вернули на доработку. Сверь результат с требованиями карточки.', 5000),
     counts: { ...run.counts, ci: 0, review: 0 },
-    roundStart: { executions: run.counts.executions, usd: run.counts.usd },
     execution: undefined, agentResult: undefined, pendingSha: undefined, publishedAt: undefined, pipeline: undefined,
     ciFixOf: undefined, mergeSha: undefined, deploySince: undefined, deployPipeline: undefined, deployJob: undefined,
     deployRequestedAt: undefined, verifySince: undefined, resumeStage: undefined, error: undefined,

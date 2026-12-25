@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg';
 import { ApiError, GitLab, Kaiten, matchingMr, type GitProject, type MergeRequest } from './api.js';
 import { board, columns, type Config } from './config.js';
 import {
+  limitsText,
   afterPublish, allowedAt, allowedStart, assigned, command, commentAllowed, logExcerpt, nextRound, onBoard, redact, returned,
   revision, terminal, transition, workColumn,
   type Card, type Comment, type Kind, type Run, type Stage,
@@ -221,7 +222,8 @@ export class Orchestrator {
       switch (cmd?.name) {
         case 'status':
           report = 'Режим ' + current.mode + ', этап ' + current.stage + ', запусков ' + current.counts.executions +
-            (current.mr ? '\nMR: ' + current.mr.url : '') + (current.error ? '\n' + current.error : '');
+            (current.mr ? '\nMR: ' + current.mr.url : '') + (current.error ? '\n' + current.error : '') +
+            limitsText(current.limits, this.config.timeZone);
           break;
         case 'pause':
         case 'cancel': {
@@ -425,37 +427,34 @@ export class Orchestrator {
       current = await this.verify(run, job, signal);
       run = current.live;
       let result = run.execution ? await this.runtime.savedResult(run, run.execution.number) : undefined;
-      let budget = run.execution?.budget ?? 0;
       if (!result) {
-        const start = run.roundStart ?? { executions: 0, usd: 0 };
-        budget = Math.min(this.config.maxExecutionUsd, this.config.maxRunUsd - (run.counts.usd - start.usd));
-        if (budget <= 0 || run.counts.executions - start.executions >= this.config.maxExecutions) throw new Error('Лимит запусков или расхода Claude Code исчерпан');
         const number = run.counts.executions + 1;
         run = await this.save(run, {
-          ...run, execution: { number, budget }, counts: { ...run.counts, executions: number, usd: run.counts.usd + budget },
+          ...run, execution: { number }, counts: { ...run.counts, executions: number },
         }, job, undefined, undefined, async (db, updated) => {
           await db.query("UPDATE agent_executions SET ended_at=now(), outcome='interrupted' WHERE run_id=$1 AND ended_at IS NULL", [updated.id]);
-          await db.query('INSERT INTO agent_executions (run_id, number, reserved_usd) VALUES ($1,$2,$3)', [updated.id, number, budget]);
+          await db.query('INSERT INTO agent_executions (run_id, number, reserved_usd) VALUES ($1,$2,0)', [updated.id, number]);
         });
-        result = await this.runtime.develop(run, budget, signal);
+        result = await this.runtime.develop(run, signal);
       }
       current = await this.verify(run, job, signal);
       run = current.live;
       const settled = {
-        ...run, sessionStarted: true, execution: undefined,
-        counts: { ...run.counts, usd: Math.max(0, run.counts.usd - budget + result.usd) },
+        ...run, sessionStarted: true, execution: undefined, limits: result.limits?.length ? result.limits : run.limits,
+        counts: { ...run.counts, usd: run.counts.usd + result.usd },
       };
+      const limits = limitsText(settled.limits, this.config.timeZone);
       const record = (db: PoolClient, updated: Run) => db.query(
         'UPDATE agent_executions SET ended_at=now(), outcome=$3, actual_usd=$4 WHERE run_id=$1 AND number=$2',
         [updated.id, updated.counts.executions, result.outcome, result.usd]);
       if (result.outcome === 'needs_clarification') {
         await this.save(run, transition({ ...settled, questionAt: Date.now() }, 'clarification'), job, current.card,
-          'Нужно уточнение. Ответьте комментарием в этой карточке.\n' + (result.questions ?? []).map((q) => '- ' + redact(q, 400)).join('\n'), record);
+          'Нужно уточнение. Ответьте комментарием в этой карточке.\n' + (result.questions ?? []).map((q) => '- ' + redact(q, 400)).join('\n') + limits, record);
         return;
       }
       if (result.outcome !== 'implemented') {
         const why = (result.outcome === 'no_changes' ? 'Изменений нет. ' : 'Claude Code остановился. ') + redact(result.summary);
-        await this.save(run, this.haltState(settled, 'blocked', why), job, current.card, why, record);
+        await this.save(run, this.haltState(settled, 'blocked', why), job, current.card, why + limits, record);
         return;
       }
       run = await this.save(run, { ...settled, agentResult: { summary: redact(result.summary) } }, job, undefined, undefined, record);
@@ -491,7 +490,8 @@ export class Orchestrator {
     const next = transition({ ...run, head: sha, pendingSha: undefined, publishedAt: Date.now(),
       mr: { iid: mr.iid, url: mrUrl.href } }, 'review');
     await this.save(run, next, job, current.card, (localChecks ? 'Локальные проверки прошли.' : 'Изменения готовы, тесты выполняет пайплайн GitLab.') +
-      (run.initialChecks === 'failed' ? ' На базовой ревизии часть проверок падала.' : '') + '\nMR: ' + mrUrl.href);
+      (run.initialChecks === 'failed' ? ' На базовой ревизии часть проверок падала.' : '') + '\nMR: ' + mrUrl.href +
+      limitsText(run.limits, this.config.timeZone));
   }
 
   private async advance(run: Run, card: Card) {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ApiError, Kaiten, matchingMr } from '../src/api.js';
 import { board, columns, configureBoard, type Config } from '../src/config.js';
-import { allowedAt, allowedStart, assigned, command, commentAllowed, logExcerpt, nextRound, redact, returned, revision, transition, type Card, type Run } from '../src/domain.js';
+import { allowedAt, allowedStart, assigned, command, commentAllowed, limitsText, logExcerpt, nextRound, redact, returned, revision, transition, type Card, type Run } from '../src/domain.js';
 import { changesFromStatus, execute, parseResult } from '../src/runtime.js';
 import { sandboxProfile } from '../src/native-claude.js';
 
@@ -81,7 +81,6 @@ test('a published card moved back starts a new round, a card left in its work co
   assert.equal(fresh.head, undefined);
   assert.equal(fresh.feedback, 'Ещё один случай\nПроверить пустой ввод');
   assert.deepEqual(fresh.counts, { executions: 3, ci: 0, review: 0, usd: 4 });
-  assert.deepEqual(fresh.roundStart, { executions: 3, usd: 4 });
   const same = nextRound({ ...merged, stage: 'review' }, false);
   assert.equal(same.branch, run.branch);
   assert.deepEqual(same.mr, mr);
@@ -99,6 +98,11 @@ test('CLI result must be structured, successful and identify the expected sessio
   } };
   const output = JSON.stringify(value);
   assert.equal(parseResult(output, session).outcome, 'needs_clarification');
+  const limits = parseResult([JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: {
+    five_hour: { utilization: 0.39, resetsAt: 1798201800 }, seven_day: { utilization: 0.04, resetsAt: 1798786800 } } } }), output].join('\n'), session).limits;
+  const text = limitsText(limits, 'UTC');
+  assert.match(text, /5 часов 61% \(обновится 25\.12.*12:30.*, неделя 96% \(обновится/);
+  assert.equal(limitsText(parseResult(output, session).limits, 'UTC'), '');
   assert.throws(() => parseResult(output, 'another'));
   assert.throws(() => parseResult(JSON.stringify({ ...value, is_error: true }), session));
   assert.throws(() => parseResult(JSON.stringify({ ...value, structured_output: { ...value.structured_output, questions: [] } }), session));
