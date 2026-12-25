@@ -551,8 +551,11 @@ export class Orchestrator {
   private async launch(chat: Chat, card: Card, mode: Run['mode']) {
     if (await this.openRun(card.id)) return this.order(chat, card, { name: 'start', mode });
     if (!assigned(card, this.config.actorId)) return '✗ Карточка заблокирована, снимите блокировку.';
-    if (!allowedStart(card, mode, this.config, Number(chat.author_id))) await this.relocate(card, mode === 'auto' ? columns.ready : columns.work);
-    return this.order(chat, await this.kaiten.card(card.id), { name: 'start', mode });
+    const column = mode === 'auto' ? columns.ready : columns.work;
+    const moved = !allowedStart(card, mode, this.config, Number(chat.author_id));
+    if (moved) await this.relocate(card, column);
+    const report = await this.order(chat, await this.kaiten.card(card.id), { name: 'start', mode });
+    return report + (moved ? ' Карточка в колонке «' + this.title(column) + '».' : '');
   }
 
   /** Applies a command on behalf of the comment author and moves a waiting HITL card to work. */
