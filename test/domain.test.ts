@@ -4,6 +4,7 @@ import { ApiError, Kaiten, matchingMr } from '../src/api.js';
 import { board, columns, configureBoard, type Config } from '../src/config.js';
 import { allowedAt, allowedStart, assigned, command, commentAllowed, logExcerpt, nextRound, redact, returned, revision, transition, type Card, type Run } from '../src/domain.js';
 import { changesFromStatus, execute, parseResult } from '../src/runtime.js';
+import { sandboxProfile } from '../src/native-claude.js';
 
 configureBoard({ id: 10, spaceId: 1, columns: { ready: 11, work: 12, review: 13, test: 14, deploy: 15, done: 16 } });
 const session = '8b9bf1aa-162c-4a6e-8aa8-c40a2565599f';
@@ -133,4 +134,14 @@ test('MR must belong to the expected project, branch and target', () => {
     target_branch: 'main', state: 'opened', web_url: 'https://gitlab.example/repo/merge_requests/1', sha: 'a'.repeat(40) };
   assert.equal(matchingMr(mr, run.branch, { projectId: 100, target: 'main' }), true);
   assert.equal(matchingMr({ ...mr, source_project_id: 1 }, run.branch, { projectId: 100, target: 'main' }), false);
+});
+
+test('sandbox exposes only metadata of the folders above the workspace', () => {
+  const profile = sandboxProfile('/bin/claude', '/u/me/cred', '/u/me/private/native', '/u/me/private/native/projects',
+    '/u/me/private/native/projects/run', '/u/me/private/runs/1/workspace', '/u/me/private/runs/1/tmp', '/u/me/private/runs/1/settings');
+  const lines = profile.split('\n');
+  assert.ok(lines.includes('(allow file-read-metadata (literal "/u/me/private/runs/1") (literal "/u/me/private/runs") ' +
+    '(literal "/u/me/private") (literal "/u/me") (literal "/u"))'));
+  const writable = lines.filter((line) => line.startsWith('(allow file-write*')).join();
+  assert.equal(writable, '(allow file-write* (subpath "/u/me/private/native") (subpath "/u/me/private/runs/1/workspace") (subpath "/u/me/private/runs/1/tmp"))');
 });

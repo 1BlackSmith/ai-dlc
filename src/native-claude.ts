@@ -21,9 +21,12 @@ async function privateDirectory(path: string) {
   }
 }
 
-function sandboxProfile(binary: string, credential: string, home: string, projects: string, project: string, workspace: string, tmp: string, settings: string) {
+export function sandboxProfile(binary: string, credential: string, home: string, projects: string, project: string, workspace: string, tmp: string, settings: string) {
   const sub = (path: string) => '(subpath ' + JSON.stringify(path) + ')';
   const literal = (path: string) => '(literal ' + JSON.stringify(path) + ')';
+  // Claude Code resolves every parent of an edited file and refuses the edit if it cannot stat one of them.
+  const parents: string[] = [];
+  for (let path = dirname(workspace); path !== dirname(path); path = dirname(path)) parents.push(path);
   return [
     '(version 1)',
     '(allow default)',
@@ -34,6 +37,7 @@ function sandboxProfile(binary: string, credential: string, home: string, projec
     '(allow process-exec ' + literal(binary) + ')',
     '(allow network-outbound (remote tcp "localhost:' + nativeClaudeProxyPort + '"))',
     '(allow file-read* ' + [literal(binary), literal(credential), literal(settings), sub(home), sub(workspace), sub(tmp)].join(' ') + ')',
+    '(allow file-read-metadata ' + parents.map(literal).join(' ') + ')',
     '(allow file-write* ' + [sub(home), sub(workspace), sub(tmp)].join(' ') + ')',
     '(deny file-read* file-write* ' + sub(projects) + ')',
     '(allow file-read-data file-read-metadata ' + literal(projects) + ')',
