@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { confirmed, parseAnswer, safeFile } from '../src/chat.js';
 import { ApiError, Kaiten, matchingMr } from '../src/api.js';
 import { board, columns, configureBoard, type Config } from '../src/config.js';
 import { allowedAt, allowedStart, assigned, command, commentAllowed, limitsText, logExcerpt, nextRound, redact, returned, revision, transition, type Card, type Run } from '../src/domain.js';
@@ -148,4 +149,19 @@ test('sandbox exposes only metadata of the folders above the workspace', () => {
     '(literal "/u/me/private") (literal "/u/me") (literal "/u"))'));
   const writable = lines.filter((line) => line.startsWith('(allow file-write*')).join();
   assert.equal(writable, '(allow file-write* (subpath "/u/me/private/native") (subpath "/u/me/private/runs/1/workspace") (subpath "/u/me/private/runs/1/tmp"))');
+});
+
+test('answers are validated and risky actions need the matching words', () => {
+  const answer = { reply: 'Да', code: '', actions: [], files: [] };
+  assert.equal(parseAnswer(answer).reply, 'Да');
+  for (const bad of [{ ...answer, reply: '' }, { ...answer, files: ['../x'] }, { ...answer, actions: [{ type: 'delete', value: '' }] }]) {
+    assert.throws(() => parseAnswer(bad));
+  }
+  assert.equal(safeFile('Отчёт за год.xlsx'), true);
+  assert.equal(safeFile('.env'), false);
+  assert.equal(confirmed({ type: 'start', value: 'auto' }, 'Доведи сам до конца'), true);
+  assert.equal(confirmed({ type: 'start', value: 'auto' }, 'Самое важное?'), false);
+  assert.equal(confirmed({ type: 'move', value: 'Деплой' }, 'Выкатывай', columns.deploy), true);
+  assert.equal(confirmed({ type: 'move', value: 'Деплой' }, 'Что думаешь?', columns.deploy), false);
+  assert.equal(confirmed({ type: 'move', value: 'Ревью' }, 'Проверь', columns.review), true);
 });

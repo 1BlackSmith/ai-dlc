@@ -45,6 +45,8 @@ export interface Config {
   maxCiFixes: number;
   maxReviewFixes: number;
   timeZone: string;
+  analysisImage?: string;
+  dataFiles: string[];
   ciTimeoutMs: number;
   port: number;
 }
@@ -113,6 +115,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (job === verifyJob) throw new Error('Deployment and verification must be different CI jobs');
     deployment = { environment, job, verifyJob, url };
   }
+  const dataFiles = (Array.isArray(config.dataFiles ?? []) ? config.dataFiles ?? [] : [undefined]).map((value: unknown) => {
+    const path = string(value, 'dataFiles');
+    if (!isAbsolute(path)) throw new Error('Absolute path required: dataFiles');
+    return resolve(path);
+  });
   return {
     databaseUrl: string(env.DATABASE_URL, 'DATABASE_URL'),
     kaitenUrl: https(env.KAITEN_BASE_URL, 'KAITEN_BASE_URL'),
@@ -136,6 +143,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxCiFixes: integer(config.maxCiFixes ?? 2, 'maxCiFixes', 0, 5),
     maxReviewFixes: integer(config.maxReviewFixes ?? 3, 'maxReviewFixes', 0, 5),
     timeZone: new Intl.DateTimeFormat('ru', { timeZone: config.timeZone ?? 'UTC' }).resolvedOptions().timeZone,
+    analysisImage: config.analysisImage == null ? undefined : string(config.analysisImage, 'analysisImage'),
+    dataFiles,
     ciTimeoutMs: integer(config.ciStartupMinutes ?? 15, 'ciStartupMinutes', 1, 60) * 60000,
     port: integer(Number(env.PORT ?? 3390), 'PORT', 1024, 65535),
   };

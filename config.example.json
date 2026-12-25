@@ -11,5 +11,7 @@
   "checksImage": "node:22-bookworm-slim@sha256:8833056542b4e17c27154beeabbc27c3e14ddfe3fb9183f43b3adf7eb0462923",
   "setupCommands": [],
   "requiredChecks": [],
+  "analysisImage": "ai-dlc-analysis:1",
+  "dataFiles": [],
   "deployment": { "environment": "production", "job": "deploy", "url": "https://app.example.com/" }
 }

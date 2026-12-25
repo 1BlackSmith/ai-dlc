@@ -5,6 +5,7 @@ import { ApiError, GitLab, Kaiten, type MergeRequest } from '../src/api.js';
 import { board, columns, configureBoard, type Config } from '../src/config.js';
 import { revision, type Card, type Comment, type Run } from '../src/domain.js';
 import { Orchestrator } from '../src/orchestrator.js';
+import type { Action, Answer } from '../src/chat.js';
 import { Runtime } from '../src/runtime.js';
 import { Store } from '../src/store.js';
 
@@ -18,6 +19,8 @@ const sha = 'a'.repeat(40);
 const mergeSha = 'b'.repeat(40);
 const example: Card = { id: 99, board_id: board.id, column_id: columns.ready, lane_id: 1, condition: 1,
   title: 'Добавить проверку', blocked: false, responsible_id: 92, last_moved_at: '2026-12-24T12:00:00Z' };
+const layout = { columns: [['Бэклог', 9], ['Согласовано', 11], ['В работе', 12], ['Ревью', 13], ['Тестирование', 14], ['Деплой', 15], ['Готово', 16]]
+  .map(([title, id]) => ({ id: id as number, title: title as string })), lanes: [{ id: 1, title: 'Обычная' }] };
 const url = 'https://gitlab.example/team/project/-/merge_requests/1';
 
 test('PostgreSQL fences an old worker and deduplicates runs, jobs, commands and notifications', { skip: !database }, async () => {
@@ -26,7 +29,7 @@ test('PostgreSQL fences an old worker and deduplicates runs, jobs, commands and 
   try {
     const run: Run = { id: randomUUID(), cardId: 555, stage: 'queued', mode: 'auto', revision: '1', authorizedBy: 95, context: '',
       version: 0, branch: 'ai/kaiten-555-test', counts: { executions: 0, ci: 0, review: 0, usd: 0 }, kind: 'initial' };
-    await store.pool.query('TRUNCATE agent_runs, agent_commands RESTART IDENTITY CASCADE');
+    await store.pool.query('TRUNCATE agent_runs, agent_commands, agent_chats RESTART IDENTITY CASCADE');
     const inserted = await Promise.all(Array.from({ length: 10 }, () => store.tx((db) => store.insert(db, run))));
     assert.equal(inserted.filter(Boolean).length, 1);
     await Promise.all(Array.from({ length: 10 }, () => store.tx(async (db) => {
@@ -62,7 +65,7 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
   const store = new Store(database!);
   await store.open();
   try {
-    await store.pool.query('TRUNCATE agent_runs, agent_commands RESTART IDENTITY CASCADE');
+    await store.pool.query('TRUNCATE agent_runs, agent_commands, agent_chats RESTART IDENTITY CASCADE');
     let card = { ...example };
     let created: MergeRequest | undefined;
     let comments: Comment[] = [];
@@ -77,11 +80,13 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
       return card;
     };
     const sessions: string[] = [];
+    const questions: string[] = [];
     const post = (text: string, author = 92, id = comments.length + 1) => {
       comments = [...comments, { id, text, author_id: author, created: new Date().toISOString() }];
     };
     const kaiten = Object.assign(new Kaiten(config), {
       list: async () => card.condition === 1 ? [card] : [], card: async () => card, checklist: async () => '[]', comments: async () => comments,
+      layout: async () => layout,
       move: async (_id: number, _current: Card, column_id: number) => place(column_id),
       post: async (_id: number, text: string) => { post(text, 92); return comments.at(-1); },
     });
@@ -119,6 +124,11 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
           ? { outcome: 'needs_clarification', summary: 'Вопрос', questions: ['Какой сценарий?'], usd: 0.1 }
           : { outcome: 'implemented', summary: run.feedback, usd: 0.2 };
       },
+      answer: async (_id: string, question: { comment: string }) => {
+        questions.push(question.comment);
+        return { reply: '', code: '', actions: [{ type: 'task', value: '' }], files: [], usd: 0.1 };
+      },
+      forget: async () => undefined,
       prepareCommit: async () => sha,
       remoteHead: async (run: Run) => pushes && !run.branch.endsWith('-r2') ? sha : undefined,
       push: async () => {
@@ -128,11 +138,12 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
       },
     });
     const app = new Orchestrator(config, { store, kaiten, gitlab, runtime });
-    app['installedAt'] = new Date(Date.now() - 1000);
+    app['installedAt'] = app['chatSince'] = new Date(Date.now() - 1000);
     app['project'] = { id: 1, http_url_to_repo: 'https://gitlab.example/team/project.git', web_url: url, archived: false };
     app['running'] = true;
     const stage = async () => (await store.latest(card.id))?.stage;
     const flush = async () => { for (let i = 0; i < 8; i++) await app['drainOutbox'](); };
+    const talk = async () => { await app['converse'](); await app['talk']?.promise; await app['converse'](); };
     const process = async () => app['processJob']((await store.claim())!, new AbortController());
     post('/ai start auto', 777);
     await app['scan']();
@@ -151,6 +162,10 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
     assert.equal(await stage(), 'clarification');
     post('Сценарий с повторным запросом.');
     await app['scan']();
+    await talk();
+    assert.match(comments.at(-1)!.text, /Ответ принят[^]*-reply\]$/);
+    await app['scan']();
+    assert.equal(questions.length, 1, 'the agent must not answer itself');
     await process();
     assert.equal((await store.latest(card.id))?.pendingSha, sha);
     await store.pool.query("UPDATE agent_jobs SET available_at=now() WHERE status='pending'");
@@ -185,11 +200,12 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
 
     post('Добавь пустой ввод.');
     await app['scan']();
-    await flush();
-    assert.equal(await stage(), 'done');
-    place(columns.work);
+    await talk();
+    assert.equal(await stage(), 'queued', 'a plain remark starts the next round');
     await app['scan']();
     await flush();
+    assert.equal(card.column_id, columns.work);
+    await app['scan']();
     const second = (await store.latest(card.id))!;
     assert.equal(second.round, 2);
     assert.match(second.feedback ?? '', /пустой ввод/);
@@ -230,4 +246,108 @@ test('HITL merges only after the developer moves the card to deployment', async 
   await app['merge'](run, live, mr);
   assert.equal(accepted, 1);
   await app.store.pool.end();
+});
+
+test('plain comments are answered at any stage and move, edit and drive the card in HITL', { skip: !database }, async () => {
+  const config = { ...auth, databaseUrl: database!, kaitenUrl: 'https://example.kaiten.ru', gitlabUrl: 'https://gitlab.example',
+    target: 'main', projectId: 1, timeZone: 'UTC', dataFiles: [], maxReviewFixes: 3 } as unknown as Config;
+  const store = new Store(database!);
+  await store.open();
+  try {
+    await store.pool.query('TRUNCATE agent_runs, agent_commands, agent_chats RESTART IDENTITY CASCADE');
+    let card: Card = { ...example, column_id: 9, description: 'Старое' };
+    let comments: Comment[] = [];
+    const attached: string[] = [];
+    const say = (text: string) => {
+      const created = new Date().toISOString();
+      comments = [...comments, { id: comments.length + 1, text, author_id: 92, created }];
+      card = { ...card, comment_last_added_at: created + comments.length };
+    };
+    let failures = 0;
+    let next: Partial<Answer> = {};
+    const kaiten = Object.assign(new Kaiten(config), {
+      list: async () => card.condition === 1 ? [card] : [], card: async () => card, checklist: async () => '[]', comments: async () => comments,
+      layout: async () => layout,
+      move: async (_id: number, _card: Card, column_id: number) => (card = { ...card, column_id, column_changed_at: String(comments.length) }),
+      update: async (_id: number, fields: object) => {
+        if (failures-- > 0) throw new ApiError('Kaiten', 503);
+        return (card = { ...card, ...fields });
+      },
+      attach: async (_card: Card, name: string) => { attached.push(name); },
+      post: async (_id: number, text: string) => { say(text); return comments.at(-1); },
+    });
+    const runtime = Object.assign(new Runtime({ ...config, data: '/tmp' }), {
+      answer: async () => ({ reply: '', code: '', actions: [], files: [], usd: 0, ...next }),
+      product: async () => new Uint8Array([1]), forget: async () => undefined,
+    });
+    const app = new Orchestrator(config, { store, kaiten, runtime });
+    app['installedAt'] = app['chatSince'] = new Date(Date.now() - 1000);
+    app['project'] = { id: 1, http_url_to_repo: 'https://gitlab.example/x.git', web_url: '', archived: false };
+    app['running'] = true;
+    const ask = async (text: string, answer: Partial<Answer>) => {
+      next = answer;
+      say(text);
+      const count = comments.length;
+      await app['scan']();
+      await app['converse']();
+      await app['talk']?.promise;
+      for (let i = 0; i < 3; i++) {
+        await store.pool.query("UPDATE agent_chats SET available_at=now() WHERE status='ready'");
+        await app['converse']();
+      }
+      return comments.slice(count).filter((item) => item.text.includes('-reply]')).map((item) => item.text).join('\n');
+    };
+    const act = (type: Action['type'], value = ''): Partial<Answer> => ({ actions: [{ type, value }] });
+    const run = async () => (await store.latest(card.id))!;
+
+    // A card in the backlog without a run still gets an answer and a file.
+    assert.match(await ask('Покажи отчёт', { reply: 'Проверено 18 вопросов', files: ['отчёт.xlsx'] }), /18 вопросов[^]*отчёт\.xlsx/);
+    assert.deepEqual(attached, ['отчёт.xlsx']);
+    assert.equal(await store.latest(card.id), undefined);
+
+    failures = 1;
+    assert.match(await ask('Срок до пятницы', act('due_date', '2026-12-26')), /26\.12\.2026/);
+    assert.equal(card.due_date, '2026-12-26');
+
+    // Text read from the web or the card cannot start production work without the person's own words.
+    assert.match(await ask('Что скажешь о задаче?', act('start', 'auto')), /Не стал/);
+    assert.match(await ask('Как дела?', act('move', 'Деплой')), /Не стал/);
+    assert.equal(card.column_id, 9);
+    assert.equal(await store.latest(card.id), undefined);
+
+    assert.match(await ask('Начинай', act('start', 'hitl')), /В работе/);
+    assert.equal((await run()).stage, 'queued');
+    assert.equal(card.column_id, columns.work);
+    await ask('Учти пустой ввод', act('task'));
+    assert.match((await run()).feedback ?? '', /пустой ввод/);
+
+    // Editing requirements on request keeps the run going.
+    await ask('Обнови описание', act('description', 'Новое'));
+    await app['scan']();
+    assert.equal((await run()).stage, 'queued');
+    assert.match((await run()).context, /Новое/);
+
+    // A note during coding stops the current turn and queues the same session.
+    const job = (await store.claim())!;
+    await store.tx(async (db) => store.write(db, await run(), { ...await run(), stage: 'work' }));
+    const abort = new AbortController();
+    app['worker'] = { runId: (await run()).id, abort, promise: Promise.resolve() };
+    await ask('И ещё длинный ввод', act('task'));
+    assert.equal(abort.signal.aborted, true);
+    assert.equal(await store.owns(job), false);
+    assert.equal((await run()).stage, 'queued');
+    assert.match((await run()).feedback ?? '', /пустой ввод[^]*длинный ввод/);
+    app['worker'] = undefined;
+
+    await ask('Подожди', act('pause'));
+    assert.equal((await run()).stage, 'paused');
+    await ask('Давай дальше', act('resume'));
+    assert.equal((await run()).stage, 'queued');
+    await ask('Дальше сам', act('start', 'auto'));
+    assert.equal((await run()).mode, 'auto');
+    await ask('Выкатывай', act('move', 'Деплой'));
+    assert.equal(card.column_id, columns.deploy);
+  } finally {
+    await store.close();
+  }
 });

@@ -1,6 +1,6 @@
 import { parse } from 'yaml';
 import { board, type Config, type Deployment as DeploymentProfile } from './config.js';
-import { onBoard, type Card, type Comment } from './domain.js';
+import { onBoard, type Card, type CardFile, type Comment } from './domain.js';
 
 export class ApiError extends Error {
   constructor(readonly service: string, readonly status: number, readonly retryMs?: number) {
@@ -10,14 +10,15 @@ export class ApiError extends Error {
 
 async function request<T>(service: string, base: string, headers: HeadersInit, path: string, method = 'GET', body?: object,
   read: (response: Response) => Promise<unknown> = (response) => response.json()): Promise<T> {
+  const form = body instanceof FormData;
   let response: Response;
   try {
     response = await fetch(base + path, {
       method,
       redirect: 'error',
-      headers: { ...headers, Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      headers: { ...headers, Accept: 'application/json', ...(form ? {} : { 'Content-Type': 'application/json' }) },
+      body: form ? body : body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(form ? 120000 : 15000),
     });
   } catch {
     throw new ApiError(service, 503);
@@ -72,7 +73,8 @@ export class Kaiten {
 
   async checklist(card: Card): Promise<string> {
     const values = [];
-    for (const entry of card.checklists ?? []) {
+    // Kaiten stops embedding checklists into the card in 2027.
+    for (const entry of await this.call<Array<{ id: number; name?: string }>>('/cards/' + card.id + '/checklists')) {
       if (!Number.isSafeInteger(entry.id)) continue;
       const data = await this.call<{ name?: string; items?: Array<{ text?: string }> }>('/cards/' + card.id + '/checklists/' + entry.id);
       values.push([data.name ?? entry.name ?? '', (data.items ?? []).map((item) => item.text ?? '')]);
@@ -87,6 +89,53 @@ export class Kaiten {
   move(id: number, card: Card, column: number) {
     // Keep board_id out of the PATCH: an intervening move cannot pull a card back from another board.
     return this.call<Card>('/cards/' + id, 'PATCH', { column_id: column, lane_id: card.lane_id });
+  }
+
+  layout() {
+    return this.call<{ columns: Array<{ id: number; title: string }>; lanes: Array<{ id: number; title: string }> }>('/boards/' + board.id);
+  }
+
+  update(id: number, fields: Partial<Record<'title' | 'description' | 'size_text' | 'due_date' | 'due_date_time_present' | 'asap' | 'lane_id' | 'blocked' | 'condition', unknown>>) {
+    return this.call<Card>('/cards/' + id, 'PATCH', fields);
+  }
+
+  block(id: number, reason: string) {
+    return this.call('/cards/' + id + '/blockers', 'POST', { reason });
+  }
+
+  addTag(id: number, name: string) {
+    return this.call('/cards/' + id + '/tags', 'POST', { name });
+  }
+
+  async removeTag(card: Card, name: string) {
+    const tag = card.tags?.find((item) => item.name.toLowerCase() === name.toLowerCase());
+    if (!tag) return false;
+    await this.call('/cards/' + card.id + '/tags/' + tag.id, 'DELETE');
+    return true;
+  }
+
+  /** Restricted files open only through a short-lived signed address, never through a public link. */
+  attach(card: Card, name: string, content: Uint8Array<ArrayBuffer>) {
+    if (!card.uid) throw new Error('Kaiten не вернул UID карточки');
+    const form = new FormData();
+    form.append('file', new Blob([content]), name);
+    return this.call('/cards/' + card.uid + '/files', 'POST', form);
+  }
+
+  async download(card: Card, file: CardFile, maxBytes: number): Promise<Uint8Array> {
+    const address = file.type === 11
+      ? (await this.call<{ url: string }>('/cards/' + card.uid + '/files/' + file.id)).url : file.url;
+    if (new URL(address).protocol !== 'https:') throw new Error('Вложение доступно не по HTTPS');
+    const response = await fetch(address, { signal: AbortSignal.timeout(120000) });
+    if (!response.ok || !response.body) throw new ApiError('Kaiten files', response.status);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      size += chunk.length;
+      if (size > maxBytes) throw new Error('Вложение слишком большое');
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
   }
 }
 

@@ -20,8 +20,16 @@ export interface Card {
   last_moved_at?: string | null;
   column_changed_at?: string | null;
   members?: Array<{ id: number; type: number }>;
-  checklists?: Array<{ id: number; name?: string }>;
+  uid?: string;
+  asap?: boolean;
+  due_date?: string | null;
+  size_text?: string | null;
+  comment_last_added_at?: string | null;
+  tags?: Array<{ id: number; name: string }>;
+  files?: CardFile[];
 }
+
+export interface CardFile { id: number | string; name: string; url: string; type: number; size?: number | string | null; deleted?: boolean }
 
 export interface Comment {
   id: number;
@@ -105,9 +113,14 @@ export function onBoard(card: Pick<Card, 'board_id' | 'condition'>): boolean {
   return card.board_id === board.id && card.condition === 1;
 }
 
-export function assigned(card: Card, actorId: number): boolean {
+/** The agent is responsible for the card, blocked or not. */
+export function mine(card: Card, actorId: number): boolean {
   const responsible = card.responsible_id === undefined ? card.members?.find((item) => item.type === 2)?.id : card.responsible_id;
-  return onBoard(card) && card.blocked === false && responsible === actorId;
+  return onBoard(card) && responsible === actorId;
+}
+
+export function assigned(card: Card, actorId: number): boolean {
+  return mine(card, actorId) && card.blocked === false;
 }
 
 export function allowedStart(card: Card, mode: Mode, config: Pick<Config, 'actorId' | 'authorized'>, author: number): boolean {
@@ -121,7 +134,7 @@ export function revision(card: Card, checklist = ''): string {
 
 const transitions: Record<Stage, Stage[]> = {
   queued: ['work'],
-  work: ['clarification', 'review'],
+  work: ['clarification', 'review', 'queued'],
   clarification: ['queued'],
   review: ['test', 'queued'],
   test: ['merge', 'queued'],
@@ -214,7 +227,17 @@ export function commentAllowed(
   if (value.deleted || (value.type !== undefined && value.type !== 1) || !Number.isSafeInteger(value.id) ||
       value.id <= cursor || !config.authorized.has(value.author_id) || typeof value.text !== 'string') return false;
   if (value.author_id !== config.actorId) return true;
-  return config.allowSharedKaitenActor === true && !/\[ai:[a-f0-9]{8}-[a-z0-9-]+\]\s*$/i.test(value.text);
+  return config.allowSharedKaitenActor === true && !byAgent(value.text);
+}
+
+export const byAgent = (text: string) => /\[ai:[a-f0-9]{8}-[a-z0-9-]+\]\s*$/i.test(text);
+
+/** The column a person has to choose before a HITL run continues. */
+export function awaitedColumn(run: Run, card: Card): number | undefined {
+  if (run.mode !== 'hitl') return undefined;
+  if (run.stage === 'merge') return card.column_id === columns.deploy ? undefined : columns.deploy;
+  if (allowedAt(run, card)) return undefined;
+  return run.stage === 'queued' ? columns.work : workColumn(run.stage);
 }
 
 export function redact(value: string, limit = 1600): string {

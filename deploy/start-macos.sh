@@ -33,6 +33,8 @@ if [ "${1:-}" = "--prepare" ]; then
   npm run build
   checks_image=$(node -p 'require(process.env.CONFIG_FILE).checksImage')
   docker pull "$checks_image"
+  analysis_image=$(node -p 'require(process.env.CONFIG_FILE).analysisImage ?? ""')
+  if [ -n "$analysis_image" ]; then docker build --quiet --tag "$analysis_image" worker/analysis; fi
 fi
 docker compose up -d --wait postgres proxy
 if [ "${1:-}" = "--prepare" ]; then

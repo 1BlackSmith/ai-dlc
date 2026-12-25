@@ -1,16 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
-import { ApiError, GitLab, Kaiten, matchingMr, type GitProject, type MergeRequest } from './api.js';
+import { ApiError, GitLab, Kaiten, matchingMr, type CiJob, type GitProject, type MergeRequest } from './api.js';
+import { confirmed, type Action, type Answer, type Chat } from './chat.js';
 import { board, columns, type Config } from './config.js';
 import {
   limitsText,
-  afterPublish, allowedAt, allowedStart, assigned, command, commentAllowed, logExcerpt, nextRound, onBoard, redact, returned,
+  afterPublish, allowedAt, allowedStart, assigned, awaitedColumn, byAgent, command, commentAllowed, logExcerpt, mine, nextRound, onBoard, redact, returned,
   revision, terminal, transition, workColumn,
-  type Card, type Comment, type Kind, type Run, type Stage,
+  type Card, type Command, type Comment, type Kind, type Run, type Stage,
 } from './domain.js';
 import { ExecutionError, Runtime } from './runtime.js';
-import { Store, type Job, type Notice } from './store.js';
+import { Conflict, Store, type Job, type Notice } from './store.js';
 
 const stop = new Set<Stage>(['paused', 'blocked', 'cancelled', 'done', 'closed']);
 const mergePending = new Set(['checking', 'unchecked', 'preparing', 'approvals_syncing', 'ci_still_running']);
@@ -21,6 +22,10 @@ const backoff = (attempt: number, error: unknown) =>
   Math.max(1000 * Math.min(2 ** attempt, 300) + Math.floor(Math.random() * 500),
     error instanceof ApiError ? error.retryMs ?? 0 : 0);
 const message = (error: unknown) => redact(error instanceof Error ? error.message : 'Неизвестная ошибка');
+
+const columnNames: Record<keyof typeof columns, string> = {
+  ready: 'Согласовано', work: 'В работе', review: 'Ревью', test: 'Тестирование', deploy: 'Деплой', done: 'Готово',
+};
 
 function log(event: string, extras: object = {}) {
   console.log(JSON.stringify({ time: new Date().toISOString(), event, ...extras }));
@@ -33,13 +38,20 @@ export class Orchestrator {
   readonly runtime: Runtime;
   private project!: GitProject;
   private installedAt!: Date;
+  private chatSince!: Date;
   private running = false;
   private ready = false;
   private worker?: { runId: string; abort: AbortController; promise: Promise<void> };
+  private talk?: { id: string; since: number; abort: AbortController; promise: Promise<void> };
+  /** Comments already handed over, and the last comment time of the cards without a run. */
+  private readonly handled = new Set<number>();
+  private readonly seen = new Map<number, string>();
+  private titles: Array<{ id: number; title: string }> = [];
   private loop?: Promise<void>;
   private wake?: () => void;
   private nextPoll = 0;
   private lastPrune = 0;
+  private limits?: Run['limits'];
 
   constructor(readonly config: Config, overrides: Partial<Pick<Orchestrator, 'store' | 'kaiten' | 'gitlab' | 'runtime'>> = {}) {
     this.store = overrides.store ?? new Store(config.databaseUrl);
@@ -52,6 +64,7 @@ export class Orchestrator {
     await this.store.open();
     try {
       this.installedAt = await this.store.installedAt();
+      this.chatSince = await this.store.chatSince();
       await this.runtime.assertAvailable();
       await this.runtime.recover();
       await this.store.recover();
@@ -70,9 +83,11 @@ export class Orchestrator {
     this.ready = false;
     this.running = false;
     this.worker?.abort.abort(new Error('Service stopping'));
+    this.talk?.abort.abort(new Error('Service stopping'));
     this.wake?.();
     await this.loop;
     await this.worker?.promise;
+    await this.talk?.promise;
     await this.store.close();
   }
 
@@ -104,6 +119,7 @@ export class Orchestrator {
             this.worker = { runId: job.run_id, abort, promise };
           }
         }
+        await this.converse();
         if (Date.now() - this.lastPrune > 3600000) {
           await this.prune();
           this.lastPrune = Date.now();
@@ -132,25 +148,29 @@ export class Orchestrator {
     for (const brief of cards) {
       const active = known.get(brief.id);
       known.delete(brief.id);
-      if (!active && brief.column_id !== columns.ready && brief.column_id !== columns.work) continue;
+      const news = brief.comment_last_added_at ?? '';
+      if (!active && brief.column_id !== columns.ready && brief.column_id !== columns.work &&
+          (!news || this.seen.get(brief.id) === news || Date.parse(news) < this.chatSince.getTime())) continue;
       try {
         const card = await this.kaiten.card(brief.id);
-        if (!assigned(card, this.config.actorId)) {
-          if (active && !stopped(active)) await this.halt(active, 'paused', 'Назначение, доступность или доска карточки изменились.', card);
-          continue;
-        }
-        const checklist = await this.kaiten.checklist(card);
         let run = active;
+        if (run && !stopped(run) && !assigned(card, this.config.actorId)) {
+          run = await this.halt(run, 'paused', 'Карточку заблокировали, сняли с меня или убрали с доски.', card);
+        }
+        if (!mine(card, this.config.actorId)) continue;
+        const checklist = await this.kaiten.checklist(card);
         const back = Boolean(run && returned(run, card));
         if (run && !back && !stopped(run) && run.revision !== revision(card, checklist)) {
-          run = await this.halt(run, 'paused', 'Требования изменились. Проверьте карточку и отправьте /ai resume.', card);
+          run = await this.halt(run, 'paused', 'Требования в карточке изменились. Проверьте их и напишите, что можно продолжать.', card);
         }
         const comments = await this.kaiten.comments(card.id);
         for (const feedback of comments
-          .filter((item) => commentAllowed(item, this.config, run?.cursor ?? 0) && Date.parse(item.created) >= this.installedAt.getTime())
+          .filter((item) => !this.handled.has(item.id) && commentAllowed(item, this.config, run?.cursor ?? 0) &&
+            Date.parse(item.created) >= (active ? this.installedAt : this.chatSince).getTime())
           .sort((a, b) => a.id - b.id)) {
           run = await this.control(card, checklist, feedback, run);
         }
+        this.seen.set(card.id, news);
         if (run && returned(run, card) && !await this.store.hasPendingMove(run.id)) run = await this.rework(run, card, checklist);
         if (run && !stopped(run) && this.worker?.runId !== run.id) await this.advance(run, card);
       } catch (error) {
@@ -192,111 +212,413 @@ export class Orchestrator {
     });
   }
 
+  /** Known commands run at once. Any other text goes to Claude, which answers and picks the actions. */
   private async control(card: Card, checklist: string, feedback: Comment, current?: Run): Promise<Run | undefined> {
     const cmd = command(feedback.text);
-    const additionalAnswer = current?.stage === 'queued' && current.kind === 'clarification';
-    const remark = !cmd && Boolean(current && afterPublish(current));
-    const answer = !cmd && (current?.stage === 'clarification' || additionalAnswer) &&
-      Date.parse(feedback.created) >= (current?.questionAt ?? 0);
     const text = feedback.text.trim();
-    if (!cmd && (!text || text.startsWith('/') || (!remark && !answer))) return current;
-    let interrupt = false;
-    const result = await this.store.tx(async (db) => {
-      if (!await this.store.command(db, feedback.id, card.id)) return current;
-      if (cmd?.name === 'start' && (!current || terminal(current.stage))) {
-        if (!allowedStart(card, cmd.mode, this.config, feedback.author_id)) return current;
-        const id = randomUUID();
-        const run: Run = {
-          id, cardId: card.id, mode: cmd.mode, stage: 'queued', version: 0,
-          revision: revision(card, checklist), context: this.context(card, checklist),
-          authorizedBy: feedback.author_id, cursor: feedback.id, branch: 'ai/kaiten-' + card.id + '-' + id.slice(0, 8),
-          kind: 'initial', counts: { executions: 0, ci: 0, review: 0, usd: 0 },
-        };
-        if (!await this.store.insert(db, run)) return current;
-        await this.store.notify(db, run, 'start', { message: 'Задача принята. Режим ' + run.mode + '.' });
-        return run;
+    const say = (db: PoolClient, reply?: string) => this.store.ask(db, {
+      id: randomUUID(), card: card.id, comment: feedback.id, author: feedback.author_id, body: redact(text, 20000),
+    }, reply);
+    let result = current;
+    if (!cmd) {
+      if (text && Date.parse(feedback.created) >= this.chatSince.getTime()) {
+        await this.store.tx(async (db) => { if (await this.store.command(db, feedback.id, card.id)) await say(db); });
       }
-      if (!current || terminal(current.stage)) return current;
-      let next: Run = { ...current, cursor: feedback.id };
-      let report: string | undefined;
-      switch (cmd?.name) {
-        case 'status':
-          report = 'Режим ' + current.mode + ', этап ' + current.stage + ', запусков ' + current.counts.executions +
-            (current.mr ? '\nMR: ' + current.mr.url : '') + (current.error ? '\n' + current.error : '') +
-            limitsText(current.limits, this.config.timeZone);
-          break;
-        case 'pause':
-        case 'cancel': {
-          next = this.haltState(next, cmd.name === 'pause' ? 'paused' : 'cancelled', 'Команда пользователя.');
-          await this.store.invalidate(db, next.id);
-          interrupt = true;
-          report = cmd.name === 'pause' ? 'Работа приостановлена.' : 'Запуск отменён.';
-          break;
-        }
-        case 'resume':
-        case 'retry':
-          if (current.stage === (cmd.name === 'resume' ? 'paused' : 'blocked') && current.resumeStage) {
-            next = {
-              ...transition(next, current.resumeStage), revision: revision(card, checklist),
-              context: this.context(card, checklist), error: undefined, resumeStage: undefined,
-            };
-            if (current.revision !== next.revision) {
-              if (next.pendingSha || next.stage === 'deploy' || next.stage === 'done') {
-                next = { ...current, cursor: feedback.id };
-                report = 'Требования изменились после фиксации SHA. Верните карточку в «В работе» после завершения этапа или отмените запуск.';
+    } else {
+      const applied = await this.store.tx(async (db) => {
+        if (!await this.store.command(db, feedback.id, card.id)) return undefined;
+        const outcome = await this.apply(db, cmd, card, checklist, { id: feedback.id, author: feedback.author_id }, current);
+        if (outcome.run) await this.store.notify(db, outcome.run, 'comment-' + feedback.id, { message: outcome.report });
+        else await say(db, outcome.report);
+        return outcome;
+      });
+      if (applied) result = applied.run;
+      if (applied?.run && cmd.name !== 'status') await this.align(card, applied.run, cmd);
+      if (applied?.run && (cmd.name === 'pause' || cmd.name === 'cancel')) this.interrupt(applied.run.id);
+    }
+    this.handled.add(feedback.id);
+    return result;
+  }
+
+  /** Changes the run for a command, whether it was typed or understood from a comment. */
+  private async apply(db: PoolClient, cmd: Command, card: Card, checklist: string, source: { id: number; author: number }, current?: Run):
+    Promise<{ run?: Run; report: string }> {
+    const cursor = Math.max(current?.cursor ?? 0, source.id);
+    if (!current || terminal(current.stage)) {
+      if (cmd.name !== 'start') return { report: 'Разработка по этой карточке не запущена. Напишите, что можно начинать, и я начну.' };
+      if (!allowedStart(card, cmd.mode, this.config, source.author)) {
+        return { report: 'Не могу начать: карточка должна стоять в «' + this.title(columns.ready) + '», быть назначена на меня и не быть заблокирована.' };
+      }
+      const id = randomUUID();
+      const run: Run = {
+        id, cardId: card.id, mode: cmd.mode, stage: 'queued', version: 0,
+        revision: revision(card, checklist), context: this.context(card, checklist),
+        authorizedBy: source.author, cursor, branch: 'ai/kaiten-' + card.id + '-' + id.slice(0, 8),
+        kind: 'initial', counts: { executions: 0, ci: 0, review: 0, usd: 0 },
+      };
+      if (!await this.store.insert(db, run)) return { report: 'Задача уже запущена.' };
+      return { run, report: 'Задача принята. Режим ' + run.mode + '.' + this.hint(run, card) };
+    }
+    let next: Run = { ...current, cursor };
+    let report = '';
+    switch (cmd.name) {
+      case 'status':
+        report = 'Режим ' + current.mode + ', этап ' + current.stage + ', запусков ' + current.counts.executions +
+          (current.mr ? '\nMR: ' + current.mr.url : '') + (current.error ? '\n' + current.error : '') +
+          limitsText(current.limits, this.config.timeZone);
+        break;
+      case 'pause':
+      case 'cancel': {
+        next = this.haltState(next, cmd.name === 'pause' ? 'paused' : 'cancelled', 'Команда пользователя.');
+        await this.store.invalidate(db, next.id);
+        report = cmd.name === 'pause' ? 'Работа приостановлена.' : 'Запуск отменён.';
+        break;
+      }
+      case 'resume':
+      case 'retry':
+        if ((current.stage === 'paused' || current.stage === 'blocked') && current.resumeStage) {
+          next = {
+            ...transition(next, current.resumeStage), revision: revision(card, checklist),
+            context: this.context(card, checklist), error: undefined, resumeStage: undefined,
+          };
+          if (current.revision !== next.revision) {
+            if (next.pendingSha || next.stage === 'deploy' || next.stage === 'done') {
+              next = { ...current, cursor };
+              report = 'Требования изменились после фиксации SHA. Верните карточку в «В работе» после завершения этапа или отмените запуск.';
+              break;
+            }
+            next.execution = undefined;
+            next.agentResult = undefined;
+            if (['review', 'test', 'merge'].includes(next.stage)) {
+              if (next.counts.review >= this.config.maxReviewFixes) {
+                next = { ...current, cursor };
+                report = 'Требования изменились после исчерпания лимита исправлений. Нужен новый запуск.';
                 break;
               }
-              next.execution = undefined;
-              next.agentResult = undefined;
-              if (['review', 'test', 'merge'].includes(next.stage)) {
-                if (next.counts.review >= this.config.maxReviewFixes) {
-                  next = { ...current, cursor: feedback.id };
-                  report = 'Требования изменились после исчерпания лимита исправлений. Нужен новый запуск.';
-                  break;
-                }
-                next = this.followup(next, 'review_fix', 'Требования карточки обновились. Проверь новую редакцию.');
-              }
+              next = this.followup(next, 'review_fix', 'Требования карточки обновились. Проверь новую редакцию.');
             }
-            report = 'Работа возобновлена.';
-          } else report = 'Команда недоступна на текущем этапе.';
-          break;
-        case 'fix':
-          if (!current.mr || !['review', 'test', 'merge', 'done'].includes(current.stage)) {
-            report = 'Исправление доступно после открытия MR и вне деплоя.';
-          } else if ((await this.gitlab.mr(current.mr.iid)).state !== 'opened') {
-            next = nextRound({ ...next, revision: revision(card, checklist), context: this.context(card, checklist) }, true, cmd.text);
-            report = 'Замечание принято, начинаю круг ' + next.round + ' в новой ветке.' +
-              (next.mode === 'hitl' ? ' Перенесите карточку в «В работе».' : '');
-          } else if (current.counts.review >= this.config.maxReviewFixes) {
-            next = this.haltState(next, 'blocked', 'Лимит исправлений по ревью исчерпан.');
-            report = next.error;
-          } else {
-            next = this.followup(next, 'review_fix', cmd.text);
-            report = 'Замечание принято, продолжу в той же сессии.';
           }
-          break;
-        case undefined:
-          if (remark) {
-            next.remarks = redact((current.remarks ? current.remarks + '\n' : '') + text, 5000);
-            if (current.stage === 'done') report = 'Замечание записал. Чтобы начать доработку, верните карточку в «В работе».';
-          } else if (additionalAnswer) next.feedback = redact((current.feedback ?? '') + '\n' + feedback.text, 5000);
-          else {
-            next = this.followup(next, 'clarification', feedback.text);
-            report = 'Ответ принят, продолжу в той же сессии.';
-          }
-          break;
-        case 'start':
-          report = current.stage === 'done'
-            ? 'Задача выполнена. Для доработки верните карточку в «В работе» или отправьте /ai fix с замечанием.'
-            : 'Карточка уже привязана к активной сессии.';
-          break;
+          report = 'Работа возобновлена.';
+        } else report = 'Разработка не остановлена, этап ' + current.stage + '.';
+        break;
+      case 'fix':
+        if (!current.mr || !['review', 'test', 'merge', 'done'].includes(current.stage)) {
+          report = 'Исправление доступно после открытия MR и вне деплоя.';
+        } else if ((await this.gitlab.mr(current.mr.iid)).state !== 'opened') {
+          next = nextRound({ ...next, revision: revision(card, checklist), context: this.context(card, checklist) }, true, cmd.text);
+          report = 'Замечание принято, начинаю круг ' + next.round + ' в новой ветке.';
+        } else if (current.counts.review >= this.config.maxReviewFixes) {
+          next = this.haltState(next, 'blocked', 'Лимит исправлений по ревью исчерпан.');
+          report = next.error ?? '';
+        } else {
+          next = this.followup(next, 'review_fix', cmd.text);
+          report = 'Замечание принято, продолжу в той же сессии.';
+        }
+        break;
+      case 'start':
+        if (current.stage !== 'done' && cmd.mode !== current.mode) {
+          next.mode = cmd.mode;
+          report = 'Режим изменён на ' + cmd.mode + '.';
+        } else report = current.stage === 'done'
+          ? 'Задача выполнена. Для доработки напишите, что исправить, или верните карточку в «В работе».'
+          : 'Задача уже запущена: режим ' + current.mode + ', этап ' + current.stage + '.';
+        break;
+    }
+    const updated = cmd.name === 'status' || (cmd.name === 'start' && next.mode === current.mode) ? current : await this.store.write(db, current, next);
+    return { run: updated, report: report + (updated === current ? '' : this.hint(updated, card)) };
+  }
+
+  /** Tells a HITL user which column the run is waiting for. */
+  private hint(run: Run, card: Card) {
+    const column = awaitedColumn(run, card);
+    return column ? '\nЖду карточку в «' + this.title(column) + '». Перенесите её или напишите мне, что можно продолжать.' : '';
+  }
+
+  private title(id: number) {
+    const name = (Object.keys(columns) as Array<keyof typeof columns>).find((key) => columns[key] === id);
+    return this.titles.find((item) => item.id === id)?.title ?? (name ? columnNames[name] : String(id));
+  }
+
+  /** Runs one Claude answer beside development and applies finished answers in the main loop, so scans never race with them. */
+  private async converse() {
+    for (const chat of await this.store.readyChats()) {
+      try {
+        await this.deliver(chat);
+      } catch (error) {
+        log('chat_retry', { cardId: Number(chat.card_id), attempt: chat.attempts + 1, error: message(error) });
+        if (chat.attempts >= 6) await this.finishChat(chat);
+        else await this.store.saveChat(chat.id, { attempts: chat.attempts + 1, retryMs: backoff(chat.attempts + 1, error) });
       }
-      const updated = cmd?.name === 'status' || cmd?.name === 'start' ? current : await this.store.write(db, current, next);
-      if (report) await this.store.notify(db, updated, 'comment-' + feedback.id, { message: report });
-      return updated;
+    }
+    if (this.talk) {
+      if (Date.now() - this.talk.since < 90000) return;
+      const { id } = this.talk;
+      this.talk.since = Infinity;
+      const chat = await this.store.chat(id);
+      if (chat?.status === 'running' && !chat.waited) {
+        await this.reply(chat, 'wait', 'Принял, работаю над ответом.');
+        await this.store.saveChat(id, { waited: true });
+      }
+      return;
+    }
+    if (!this.running) return;
+    const chat = await this.store.claimChat();
+    if (!chat) return;
+    const abort = new AbortController();
+    const promise = this.think(chat, AbortSignal.any([abort.signal, AbortSignal.timeout(20 * 60000)]))
+      .catch((error) => log('chat_failed', { cardId: Number(chat.card_id), error: message(error) }))
+      .finally(() => { this.talk = undefined; this.wake?.(); });
+    this.talk = { id: chat.id, since: Date.now(), abort, promise };
+  }
+
+  private async think(chat: Chat, signal: AbortSignal) {
+    try {
+      const card = await this.kaiten.card(Number(chat.card_id));
+      if (!mine(card, this.config.actorId)) {
+        await this.finishChat(chat);
+        return;
+      }
+      const [comments, checklist, layout, latest] = await Promise.all([
+        this.kaiten.comments(card.id), this.kaiten.checklist(card), this.kaiten.layout(), this.store.latest(card.id)]);
+      this.titles = layout.columns;
+      const run = latest && !terminal(latest.stage) ? latest : undefined;
+      const question = {
+        now: new Intl.DateTimeFormat('ru', { timeZone: this.config.timeZone, dateStyle: 'full', timeStyle: 'short' }).format(new Date()),
+        comment: chat.body,
+        card: {
+          id: card.id, title: card.title, description: card.description ?? '', checklist, column: this.title(card.column_id),
+          lane: layout.lanes.find((item) => item.id === card.lane_id)?.title, due_date: card.due_date, asap: card.asap, size: card.size_text,
+          tags: card.tags?.map((item) => item.name), blocked: card.blocked,
+        },
+        board: {
+          columns: layout.columns.map((item) => item.title), lanes: layout.lanes.map((item) => item.title),
+          stages: Object.fromEntries(Object.entries(columns).map(([name, id]) => [name, this.title(id)])),
+        },
+        run: run && {
+          mode: run.mode, stage: run.stage, stoppedAt: run.resumeStage, reason: run.error, branch: run.branch, mr: run.mr?.url, round: run.round,
+          release: run.mergeSha, summary: run.agentResult?.summary, waitsForColumn: awaitedColumn(run, card) && this.title(awaitedColumn(run, card)!),
+        },
+        claudeLimits: limitsText(this.limits ?? run?.limits, this.config.timeZone).trim(),
+        ci: await this.ciState(run),
+        history: this.history(comments.filter((item) => item.id !== Number(chat.comment_id))),
+      };
+      const branch = run?.mr && run.head && run.stage !== 'deploy' && run.stage !== 'done' ? run.branch : this.config.target;
+      const result = await this.runtime.answer(chat.id, question, { clone: this.project.http_url_to_repo, branch },
+        (card.files ?? []).filter((file) => !file.deleted && [1, 8, 11].includes(file.type))
+          .map((file) => ({ name: file.name, load: (maxBytes: number) => this.kaiten.download(card, file, maxBytes) })), signal);
+      if (result.limits?.length) this.limits = result.limits;
+      await this.store.saveChat(chat.id, { status: 'ready', attempts: 0, result });
+      log('chat_ready', { cardId: card.id, chatId: chat.id, actions: result.actions.map((item) => item.type), files: result.files.length });
+    } catch (error) {
+      if (!this.running) return; // Startup recovery returns the question to the queue.
+      log('chat_error', { cardId: Number(chat.card_id), attempt: chat.attempts, error: message(error) });
+      if (chat.attempts < 3) {
+        await this.store.saveChat(chat.id, { status: 'pending', retryMs: 20000 * chat.attempts });
+        return;
+      }
+      const why = error instanceof ExecutionError ? 'Claude Code завершился с ошибкой. Возможно, исчерпан лимит подписки.' : message(error);
+      await this.store.saveChat(chat.id, { status: 'ready', attempts: 0,
+        result: { reply: 'Не смог ответить: ' + why + ' Повторите просьбу позже.', code: '', actions: [], files: [], usd: 0 } });
+    }
+  }
+
+  private history(comments: Comment[]) {
+    let left = 60000;
+    const output = [];
+    for (const item of comments.filter((entry) => !entry.deleted && typeof entry.text === 'string').sort((a, b) => b.id - a.id).slice(0, 40)) {
+      const text = redact(item.text, 6000);
+      left -= text.length;
+      if (left < 0) break;
+      output.unshift({ from: byAgent(item.text) ? 'агент' : this.config.authorized.has(item.author_id) ? 'пользователь' : 'другой участник', at: item.created, text });
+    }
+    return output;
+  }
+
+  private async ciState(run?: Run) {
+    if (!run?.mr || !run.head) return undefined;
+    const pipeline = await (run.mergeSha ? this.gitlab.releasePipeline(run.mergeSha) : this.gitlab.mrPipeline(run.mr.iid, run.head));
+    if (!pipeline) return undefined;
+    const jobs = await this.gitlab.jobs(pipeline.id);
+    const failed = jobs.filter((item) => item.status === 'failed');
+    return { id: pipeline.id, status: pipeline.status, jobs: jobs.map((item) => item.name + ': ' + item.status), logs: failed.length ? redact(await this.failedLogs(failed), 14000) : undefined };
+  }
+
+  private async failedLogs(jobs: CiJob[]) {
+    return (await Promise.all(jobs.slice(0, 3).map(async (item) =>
+      item.name + ':\n' + logExcerpt(await this.gitlab.trace(item.id), 4000)))).join('\n');
+  }
+
+  /** Runs the chosen actions, attaches files and only then posts the reply with the real results. */
+  private async deliver(chat: Chat) {
+    const answer = chat.result!;
+    const steps = [
+      ...answer.actions.map((action) => () => this.act(chat, action)),
+      ...answer.files.map((name) => async () => {
+        const bytes = await this.runtime.product(chat.id, name);
+        await this.kaiten.attach(await this.kaiten.card(Number(chat.card_id)), name, bytes);
+        return '✓ Файл «' + name + '» приложен к карточке.';
+      }),
+    ];
+    const notes = [...chat.notes];
+    for (let index = chat.applied; index < steps.length; index++) {
+      try {
+        notes.push(await steps[index]!());
+      } catch (error) {
+        if ((transient(error) || error instanceof Conflict) && chat.attempts < 5) throw error;
+        notes.push('✗ Не получилось: ' + message(error));
+      }
+      chat.applied = index + 1;
+      chat.notes = notes;
+      await this.store.saveChat(chat.id, { applied: index + 1, notes });
+    }
+    const text = [redact(answer.reply, 8000), notes.join('\n')].filter((part) => part.trim()).join('\n\n');
+    await this.reply(chat, 'reply', text || 'Готово.');
+    await this.finishChat(chat);
+  }
+
+  private async reply(chat: Chat, kind: string, text: string) {
+    const card = await this.kaiten.card(Number(chat.card_id));
+    const marker = '[ai:' + chat.id.slice(0, 8) + '-' + kind + ']';
+    if (card.board_id !== board.id || (await this.kaiten.comments(card.id)).some((item) => !item.deleted && item.text.includes(marker))) return;
+    await this.kaiten.post(card.id, text + '\n\n' + marker);
+  }
+
+  private async finishChat(chat: Chat) {
+    await this.store.saveChat(chat.id, { status: 'done' });
+    await this.runtime.forget(chat.id);
+  }
+
+  private async act(chat: Chat, action: Action): Promise<string> {
+    const card = await this.kaiten.card(Number(chat.card_id));
+    if (!mine(card, this.config.actorId)) return '✗ Карточка больше не назначена на меня или ушла с доски.';
+    const value = action.value.trim();
+    const same = (a: string) => (item: { title: string }) => item.title.trim().toLowerCase() === a.toLowerCase();
+    const layout = action.type === 'move' || action.type === 'lane' ? await this.kaiten.layout() : undefined;
+    const column = action.type === 'move' ? layout!.columns.find(same(value)) : undefined;
+    if (!confirmed({ ...action, value }, chat.body, column?.id)) {
+      const what = { move: 'слить и выложить изменения', start: 'запустить режим auto с выкладкой', archive: 'отправить карточку в архив', cancel: 'отменить задачу' }[action.type as string];
+      return '✗ Не стал сам решать: ' + what + '. Напишите об этом прямо, например «' +
+        ({ move: 'выкатывай', start: 'запускай в режиме авто', archive: 'в архив', cancel: 'отмени задачу' }[action.type as string]) + '».';
+    }
+    switch (action.type) {
+      case 'move': {
+        if (!column) return '✗ На доске нет колонки «' + redact(value, 60) + '».';
+        await this.relocate(card, column.id);
+        return '✓ Карточка в колонке «' + column.title + '».';
+      }
+      case 'start': return this.launch(chat, card, value === 'auto' ? 'auto' : 'hitl');
+      case 'pause': case 'resume': case 'cancel': return this.order(chat, card, { name: action.type });
+      case 'task': return this.handOver(chat, card);
+      case 'title': case 'description': return this.rewrite(card, action.type, action.value);
+      case 'size': await this.kaiten.update(card.id, { size_text: value || null }); return '✓ Размер: ' + (value || 'убран') + '.';
+      case 'due_date': {
+        if (value && (!/^\d{4}-\d\d-\d\d$/.test(value) || Number.isNaN(Date.parse(value)))) return '✗ Не понял дату «' + redact(value, 40) + '».';
+        await this.kaiten.update(card.id, { due_date: value || null, due_date_time_present: false });
+        return '✓ Срок: ' + (value ? value.split('-').reverse().join('.') : 'убран') + '.';
+      }
+      case 'asap': await this.kaiten.update(card.id, { asap: value === 'true' }); return value === 'true' ? '✓ Карточка отмечена срочной.' : '✓ Отметка срочности снята.';
+      case 'lane': {
+        const lane = layout!.lanes.find(same(value));
+        if (!lane) return '✗ На доске нет дорожки «' + redact(value, 60) + '».';
+        await this.kaiten.update(card.id, { lane_id: lane.id });
+        return '✓ Дорожка: «' + lane.title + '».';
+      }
+      case 'tag_add': if (!value) return '✗ Метка без названия.'; await this.kaiten.addTag(card.id, value.slice(0, 100)); return '✓ Метка «' + redact(value, 100) + '» добавлена.';
+      case 'tag_remove': return await this.kaiten.removeTag(card, value) ? '✓ Метка «' + redact(value, 100) + '» убрана.' : '✗ Метки «' + redact(value, 100) + '» на карточке нет.';
+      case 'block': await this.kaiten.block(card.id, redact(value, 500) || 'По просьбе пользователя'); return '✓ Карточка заблокирована.';
+      case 'unblock': await this.kaiten.update(card.id, { blocked: false }); return '✓ Блокировка снята.';
+      case 'archive': await this.kaiten.update(card.id, { condition: 2 }); return '✓ Карточка в архиве, задача закрыта.';
+    }
+  }
+
+  private async relocate(card: Card, column: number) {
+    return card.column_id === column ? card : this.kaiten.move(card.id, card, column);
+  }
+
+  /** An auto run checks its column on every poll, so a resumed or switched run needs the card in the right place. */
+  private async align(card: Card, run: Run, cmd: Command) {
+    if (run.mode !== 'auto' || stopped(run) || !['start', 'resume', 'retry'].includes(cmd.name)) return;
+    const column = run.stage === 'queued' ? (card.column_id === columns.ready ? columns.ready : columns.work) :
+      run.stage === 'merge' ? columns.test : workColumn(run.stage);
+    if (column) await this.relocate(card, column);
+  }
+
+  private async openRun(cardId: number) {
+    const run = await this.store.latest(cardId);
+    return run && !terminal(run.stage) ? run : undefined;
+  }
+
+  private async launch(chat: Chat, card: Card, mode: Run['mode']) {
+    if (await this.openRun(card.id)) return this.order(chat, card, { name: 'start', mode });
+    if (!assigned(card, this.config.actorId)) return '✗ Карточка заблокирована, снимите блокировку.';
+    if (!allowedStart(card, mode, this.config, Number(chat.author_id))) await this.relocate(card, mode === 'auto' ? columns.ready : columns.work);
+    return this.order(chat, await this.kaiten.card(card.id), { name: 'start', mode });
+  }
+
+  /** Applies a command on behalf of the comment author and moves a waiting HITL card to work. */
+  private async order(chat: Chat, card: Card, cmd: Command) {
+    const checklist = await this.kaiten.checklist(card);
+    const before = await this.openRun(card.id);
+    const { run, report } = await this.store.tx((db) =>
+      this.apply(db, cmd, card, checklist, { id: Number(chat.comment_id), author: Number(chat.author_id) }, before));
+    if (run && (cmd.name === 'pause' || cmd.name === 'cancel')) this.interrupt(run.id);
+    if (run) await this.align(card, run, cmd);
+    return this.toWork(card, run, report);
+  }
+
+  private async toWork(card: Card, run: Run | undefined, report: string) {
+    if (run?.stage === 'queued' && awaitedColumn(run, card) === columns.work && assigned(card, this.config.actorId)) {
+      await this.relocate(card, columns.work);
+      return report.split('\nЖду карточку')[0] + ' Карточка в колонке «' + this.title(columns.work) + '», начинаю.';
+    }
+    return report;
+  }
+
+  /** Passes the original comment, not Claude's wording, to development at any stage. */
+  private async handOver(chat: Chat, card: Card) {
+    const run = await this.openRun(card.id);
+    if (!run) return 'Разработка по карточке не запущена. Напишите «начинай», и я возьму задачу в работу.';
+    const text = chat.body;
+    if (['review', 'test', 'merge', 'done'].includes(run.stage)) return this.order(chat, card, { name: 'fix', text: text.slice(0, 5000) });
+    const keep = async (next: Run, report: string) => this.toWork(card, await this.store.tx((db) => this.store.write(db, run, next)), report);
+    const added = (previous?: string) => redact([previous, text].filter(Boolean).join('\n'), 5000);
+    if (run.stage === 'clarification') return keep(this.followup(run, 'clarification', text), 'Ответ принят, продолжаю разработку.');
+    if (run.stage === 'work' && !run.agentResult) {
+      await this.supersede(run, added(run.feedback));
+      return 'Передал в разработку, продолжаю с учётом комментария.';
+    }
+    if (afterPublish(run) || run.stage === 'work') {
+      return keep({ ...run, remarks: added(run.remarks) }, 'Замечание записал. Учту его, когда карточка вернётся на доработку.');
+    }
+    return keep({ ...run, feedback: added(run.feedback) }, run.stage === 'queued' ? 'Учту это в разработке.' :
+      'Записал для разработки. Сейчас она остановлена: напишите «продолжай», когда можно.');
+  }
+
+  /** Stops the current Claude turn and queues the same session again with a new note. */
+  private async supersede(run: Run, feedback?: string) {
+    const next = await this.store.tx(async (db) => {
+      await this.store.invalidate(db, run.id);
+      return this.store.write(db, run, { ...transition(run, 'queued'), execution: undefined, feedback });
     });
-    if (interrupt) this.interrupt(current?.id);
-    return result;
+    this.interrupt(run.id);
+    return next;
+  }
+
+  /** A requirement edited at the user's request must not look like a foreign change that pauses the run. */
+  private async rewrite(card: Card, field: 'title' | 'description', value: string) {
+    if (field === 'title' && !value.trim()) return '✗ Название не может быть пустым.';
+    const known = await this.openRun(card.id);
+    let run = known;
+    if (run?.stage === 'work' && !run.agentResult) {
+      run = await this.supersede(run, redact([run.feedback, 'Требования в карточке обновились, сверь с ними результат.'].filter(Boolean).join('\n'), 5000));
+    }
+    await this.kaiten.update(card.id, { [field]: value });
+    if (run && ['queued', 'clarification'].includes(run.stage)) {
+      const live = await this.kaiten.card(card.id);
+      const checklist = await this.kaiten.checklist(live);
+      await this.store.tx((db) => this.store.write(db, run, { ...run, revision: revision(live, checklist), context: this.context(live, checklist) }));
+    }
+    return field === 'title' ? '✓ Название изменено.' : '✓ Описание обновлено.';
   }
 
   private context(card: Card, checklist: string) {
@@ -339,7 +661,7 @@ export class Orchestrator {
   private notice(run: Run, card: Card, messageText: string): Notice {
     const target = run.mode === 'auto' ? workColumn(run.stage) : undefined;
     return {
-      message: messageText,
+      message: messageText + this.hint(run, card),
       move: target && card.column_id !== target
         ? { from: card.column_id, to: target, movedAt: card.last_moved_at, stage: run.stage } : undefined,
     };
@@ -363,12 +685,12 @@ export class Orchestrator {
     if (!live || stopped(live) || live.stage !== run.stage) throw new Error('Устаревшее задание');
     const card = await this.kaiten.card(run.cardId);
     if (!assigned(card, this.config.actorId) || run.revision !== revision(card, await this.kaiten.checklist(card))) {
-      await this.halt(live, 'paused', 'Карточка изменилась после начала работы. Требуется /ai resume.', card);
+      await this.halt(live, 'paused', 'Карточка изменилась после начала работы. Напишите «продолжай», если всё верно.', card);
       throw new Error('Отозваны условия исполнения');
     }
     if (live.stage === 'work' && (live.mode === 'auto' ? card.column_id !== columns.work :
         !allowedAt({ ...live, stage: 'queued' }, card))) {
-      await this.halt(live, 'paused', 'Карточку перенесли во время разработки. Проверьте этап и отправьте /ai resume.', card);
+      await this.halt(live, 'paused', 'Карточку перенесли во время разработки. Напишите «продолжай», когда можно.', card);
       throw new Error('Этап разработки изменился');
     }
     return { card, live };
@@ -383,14 +705,14 @@ export class Orchestrator {
       await this.work(job, signal);
       await this.store.finish(job);
     } catch (error) {
-      if (!this.running) return;
+      if (!this.running || !await this.store.owns(job)) return;
       const run = await this.store.get(job.run_id);
       if (!run || stopped(run)) await this.store.finish(job);
-      else if (transient(error) && job.attempts < 5) await this.store.finish(job, backoff(job.attempts, error));
+      else if ((transient(error) || error instanceof Conflict) && job.attempts < 5) await this.store.finish(job, backoff(job.attempts, error));
       else {
         let card: Card | undefined;
         try { card = await this.kaiten.card(run.cardId); } catch { /* persist stop locally */ }
-        await this.halt(run, 'blocked', message(error) + ' · /ai retry после устранения причины.', card);
+        await this.halt(run, 'blocked', message(error) + '\nКогда причина устранена, напишите «повтори».', card);
       }
     } finally {
       clearInterval(heartbeat);
@@ -515,7 +837,7 @@ export class Orchestrator {
     const expected = run.stage === 'merge' ? columns.test : workColumn(run.stage);
     if (run.mode === 'auto' && expected && card.column_id !== expected) {
       if (!(await this.store.hasPendingMove(run.id, run.stage))) {
-        await this.halt(run, 'paused', 'Колонка изменилась вне запланированного перехода. Проверьте статус и отправьте /ai resume.', card);
+        await this.halt(run, 'paused', 'Колонка изменилась вне запланированного перехода. Напишите «продолжай», когда можно.', card);
       }
       return;
     }
@@ -568,7 +890,7 @@ export class Orchestrator {
     if (pipeline.status === 'success' && run.stage === 'test') {
       await this.save(run, transition({ ...run, pipeline: pipeline.id }, 'merge'), undefined, card,
         'Тестирование успешно. Pipeline #' + pipeline.id + ' · ' + run.head?.slice(0, 12) + '.\n' +
-          (run.mode === 'auto' ? 'Сливаю MR и выкатываю.' : 'Перенесите карточку в «Деплой», и я солью MR и выкачу.'));
+          (run.mode === 'auto' ? 'Сливаю MR и выкатываю.' : 'Дальше слияние и выкладка.'));
     }
     if (pipeline.status === 'failed' && mr.state === 'merged') {
       await this.halt(run, 'blocked', 'MR принят с красным CI. Деплой не подтверждён.', card);
@@ -591,9 +913,7 @@ export class Orchestrator {
     }
     const failed = 'GitLab pipeline #' + pipeline.id + ' / ' + pipeline.sha + ': ' +
       jobs.map((item) => redact(item.name, 120) + ' #' + item.id).join(', ');
-    const logs = await Promise.all(jobs.slice(0, 3).map(async (item) =>
-      item.name + ':\n' + logExcerpt(await this.gitlab.trace(item.id), 4000)));
-    const next = this.followup({ ...run, ciFixOf: key }, 'ci_fix', failed + '\n' + logs.join('\n'));
+    const next = this.followup({ ...run, ciFixOf: key }, 'ci_fix', failed + '\n' + await this.failedLogs(jobs));
     await this.save(run, next, undefined, card, 'Тестирование обнаружило ошибки, исправляю. ' + failed);
   }
 
@@ -701,7 +1021,7 @@ export class Orchestrator {
     await this.save(run, { ...transition(run, 'done'), feedback: undefined }, undefined, card,
       'Деплой и проверка в ' + profile.environment + ' подтверждены. SHA ' + sha.slice(0, 12) +
       ', pipeline #' + pipeline.id + (profile.url ? ', ' + profile.url + ' отвечает 200' : '') + '.\nMR: ' + run.mr?.url +
-      '\nДля доработки верните карточку в «В работе». Задача закроется, когда карточка уйдёт в архив.');
+      '\nДля доработки напишите, что исправить. Задача закроется, когда карточка уйдёт в архив.');
   }
 
   private async drainOutbox() {
@@ -722,7 +1042,7 @@ export class Orchestrator {
           if (assigned(live, this.config.actorId) && live.column_id === move.from && live.last_moved_at === move.movedAt) {
             await this.kaiten.move(live.id, live, move.to);
           } else if (onBoard(live) && live.column_id !== move.to && !terminal(run.stage)) {
-            await this.halt(run, 'paused', 'Колонка изменена человеком. Сверьте статус и отправьте /ai resume.', live);
+            await this.halt(run, 'paused', 'Колонка изменена человеком. Напишите «продолжай», когда можно.', live);
           }
         }
         await this.store.finishNotice(item);
@@ -731,7 +1051,7 @@ export class Orchestrator {
         const retry = transient(error) && item.attempts < 4 ? backoff(item.attempts + 1, error) : undefined;
         if (retry === undefined) {
           const run = await this.store.get(item.run_id);
-          if (run && !stopped(run)) await this.halt(run, 'blocked', 'Не удалось синхронизировать Kaiten. Проверьте права и отправьте /ai retry.');
+          if (run && !stopped(run)) await this.halt(run, 'blocked', 'Не удалось синхронизировать Kaiten. Проверьте права и напишите «повтори».');
         }
         await this.store.finishNotice(item, retry);
       }
