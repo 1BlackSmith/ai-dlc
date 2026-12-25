@@ -31,7 +31,7 @@ services:
       - ./worker/proxy.cjs:/app/proxy.cjs:ro
     networks:
       worker:
-        aliases: [${AGENT_NAMESPACE:-ai-dlc}-proxy]
+        aliases: ["${AGENT_NAMESPACE:-ai-dlc}-proxy"]
       egress: {}
 
 networks:

@@ -21,6 +21,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - run: docker compose -f compose.yaml config --quiet
+        env:
+          POSTGRES_PASSWORD: ci
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
         env:
