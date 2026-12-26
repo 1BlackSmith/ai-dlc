@@ -4,8 +4,8 @@ import { confirmed, parseAnswer, safeFile } from '../src/chat.js';
 import { ApiError, Kaiten, matchingMr } from '../src/api.js';
 import { board, columns, configureBoard, type Config } from '../src/config.js';
 import { allowedAt, allowedStart, assigned, command, commentAllowed, limitsText, logExcerpt, nextRound, redact, returned, revision, transition, type Card, type Run } from '../src/domain.js';
-import { changesFromStatus, execute, parseResult } from '../src/runtime.js';
-import { sandboxProfile } from '../src/native-claude.js';
+import { changesFromStatus, claudeFailure, execute, ExecutionError, parseResult, Runtime } from '../src/runtime.js';
+import { NativeClaude, sandboxProfile } from '../src/native-claude.js';
 
 configureBoard({ id: 10, spaceId: 1, columns: { ready: 11, work: 12, review: 13, test: 14, deploy: 15, done: 16 } });
 const session = '8b9bf1aa-162c-4a6e-8aa8-c40a2565599f';
@@ -25,6 +25,53 @@ test('start is constrained to the board, current responsible, ready status and a
   assert.equal(assigned({ ...card, members: [{ id: 900, type: 1 }] }, 900), false);
   assert.equal(allowedStart({ ...card, column_id: columns.work }, 'auto', auth, 901), false);
   assert.equal(allowedStart({ ...card, column_id: columns.work }, 'hitl', auth, 901), true);
+});
+
+const failed = (result: string) => JSON.stringify({ type: 'system' }) + '\n' + JSON.stringify({ type: 'result', is_error: true, result }) + '\n';
+
+test('a failed Claude turn reports its real reason and says whether waiting helps', () => {
+  const expired = claudeFailure(failed('Failed to authenticate. API Error: 401 OAuth access token has expired.'));
+  assert.deepEqual([expired.kind, expired.temporary], ['login', true]);
+  assert.equal(claudeFailure(failed("You've hit your session limit · resets 8pm")).kind, 'limit');
+  assert.equal(claudeFailure(failed('API Error: 529 Overloaded')).kind, 'service');
+  const other = claudeFailure(failed('Prompt is too long'));
+  assert.equal(other.temporary, false);
+  assert.match(other.message, /Prompt is too long/);
+  assert.equal(claudeFailure('not json').kind, 'other');
+});
+
+test('an expired sign-in is renewed and the same turn is repeated once', async () => {
+  const runtime = new Runtime({ claudeExecutable: '/bin/echo', data: '/tmp' } as unknown as Config);
+  let renewed = 0;
+  let turns = 0;
+  const signal = new AbortController().signal;
+  const stub = (failures: number, text: string) => {
+    renewed = turns = 0;
+    Object.assign(runtime, {
+      keepLogin: async (force = false) => { if (force) renewed++; },
+      sandboxTurn: async () => { if (turns++ < failures) throw new ExecutionError('claude', 1, failed(text)); return 'done'; },
+    });
+    return runtime['claudeTurn'](session, 'x', { schema: {}, tools: '', system: '', signal, timeoutMs: 1000 });
+  };
+  assert.equal(await stub(1, 'API Error: 401'), 'done');
+  assert.deepEqual([renewed, turns], [1, 2]);
+  await assert.rejects(stub(5, 'API Error: 401'), { kind: 'login' });
+  assert.deepEqual([renewed, turns], [1, 2]);
+  await assert.rejects(stub(5, 'session limit reached'), { kind: 'limit' });
+  assert.deepEqual([renewed, turns], [0, 1]);
+});
+
+test('the sign-in is renewed only shortly before it expires', async () => {
+  const runtime = new Runtime({ claudeExecutable: '/usr/bin/true', data: '/tmp' } as unknown as Config);
+  let left = 3600000;
+  let calls = 0;
+  Object.assign(runtime['claude'], { loginLeft: async () => left, loginTurn: () => { calls++; return ['/usr/bin/true']; } } satisfies Partial<NativeClaude>);
+  await runtime.keepLogin();
+  assert.equal(calls, 0);
+  left = 60000;
+  await Promise.all([runtime.keepLogin(), runtime.keepLogin()]);
+  await runtime.keepLogin();
+  assert.equal(calls, 1);
 });
 
 test('commands are explicit and ignore bot, system, deleted and older comments', () => {

@@ -1,4 +1,4 @@
-import { lstat, mkdir, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Argv } from './config.js';
@@ -84,6 +84,23 @@ export class NativeClaude {
     } else if (!local.isFile() || local.uid !== process.getuid?.() || (local.mode & 0o077)) {
       throw new Error('Native Claude credentials must be an owner-only file');
     }
+  }
+
+  /** Milliseconds until the subscription sign-in expires. */
+  async loginLeft(now = Date.now()) {
+    const stored = JSON.parse(await readFile(join(this.configDir, '.credentials.json'), 'utf8'));
+    const expiresAt = Number(stored?.claudeAiOauth?.expiresAt);
+    return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt - now : Infinity;
+  }
+
+  /**
+   * The sandbox must not write the owner's credentials, so Claude Code cannot renew the sign-in there.
+   * One short turn without tools outside the sandbox lets Claude Code renew and store it itself.
+   */
+  loginTurn(): Argv {
+    if (!this.binary) throw new Error('Native Claude Code is not initialized');
+    return [this.binary, '-p', '--output-format', 'json', '--safe-mode', '--tools', '', '--strict-mcp-config',
+      '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--no-session-persistence', '--model', 'haiku', 'ok'];
   }
 
   async prepare(workspace: string) {

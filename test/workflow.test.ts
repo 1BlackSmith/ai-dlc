@@ -6,7 +6,7 @@ import { board, columns, configureBoard, type Config } from '../src/config.js';
 import { revision, type Card, type Comment, type Run } from '../src/domain.js';
 import { Orchestrator } from '../src/orchestrator.js';
 import type { Action, Answer } from '../src/chat.js';
-import { Runtime } from '../src/runtime.js';
+import { ClaudeError, Runtime } from '../src/runtime.js';
 import { Store } from '../src/store.js';
 
 configureBoard({ id: 10, spaceId: 1, columns: { ready: 11, work: 12, review: 13, test: 14, deploy: 15, done: 16 } });
@@ -264,6 +264,7 @@ test('plain comments are answered at any stage and move, edit and drive the card
       card = { ...card, comment_last_added_at: created + comments.length };
     };
     let failures = 0;
+    let outage: Error | undefined;
     let next: Partial<Answer> = {};
     const kaiten = Object.assign(new Kaiten(config), {
       list: async () => card.condition === 1 ? [card] : [], card: async () => card, checklist: async () => '[]', comments: async () => comments,
@@ -280,7 +281,10 @@ test('plain comments are answered at any stage and move, edit and drive the card
       post: async (_id: number, text: string) => { say(text); return comments.at(-1); },
     });
     const runtime = Object.assign(new Runtime({ ...config, data: '/tmp' }), {
-      answer: async () => ({ reply: '', code: '', actions: [], files: [], usd: 0, ...next }),
+      answer: async () => {
+        if (outage) throw outage;
+        return { reply: '', code: '', actions: [], files: [], usd: 0, ...next };
+      },
       product: async () => new Uint8Array([1]), forget: async () => undefined,
     });
     const app = new Orchestrator(config, { store, kaiten, runtime });
@@ -317,6 +321,18 @@ test('plain comments are answered at any stage and move, edit and drive the card
     failures = 1;
     assert.match(await ask('Срок до пятницы', act('due_date', '2026-12-26')), /26\.12\.2026/);
     assert.equal(card.due_date, '2026-12-26');
+
+    // An outage of Claude keeps the request: it is answered later without a new comment.
+    outage = new ClaudeError('истёк вход в Claude', 'login');
+    assert.equal(await ask('Подготовь спецификацию', { reply: 'Спецификация готова' }), '');
+    assert.match(comments.at(-1)!.text, /истёк вход[^]*повторю сам/);
+    outage = undefined;
+    await store.pool.query("UPDATE agent_chats SET available_at=now() WHERE status='pending'");
+    for (let i = 0; i < 2; i++) {
+      await app['converse']();
+      await app['talk']?.promise;
+    }
+    assert.match(comments.at(-1)!.text, /Спецификация готова/);
 
     // Text read from the web or the card cannot start production work without the person's own words.
     assert.match(await ask('Что скажешь о задаче?', act('start', 'auto')), /Не стал/);

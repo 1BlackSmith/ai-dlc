@@ -10,9 +10,10 @@ import {
   revision, terminal, transition, workColumn,
   type Card, type Command, type Comment, type Kind, type Run, type Stage,
 } from './domain.js';
-import { ExecutionError, Runtime } from './runtime.js';
+import { ClaudeError, ExecutionError, Runtime } from './runtime.js';
 import { Conflict, Store, type Job, type Notice } from './store.js';
 
+const claudeRetryMs = 5 * 60000;
 const stop = new Set<Stage>(['paused', 'blocked', 'cancelled', 'done', 'closed']);
 const mergePending = new Set(['checking', 'unchecked', 'preparing', 'approvals_syncing', 'ci_still_running']);
 const shaPattern = /^[a-f0-9]{40,64}$/;
@@ -109,6 +110,7 @@ export class Orchestrator {
           this.nextPoll = Date.now() + this.config.pollMs;
           await this.scan();
         }
+        void this.runtime.keepLogin().catch((error) => log('login_failed', { error: message(error) }));
         await this.drainOutbox();
         if (!this.worker && this.running) {
           const job = await this.store.claim();
@@ -413,13 +415,17 @@ export class Orchestrator {
     } catch (error) {
       if (!this.running) return; // Startup recovery returns the question to the queue.
       log('chat_error', { cardId: Number(chat.card_id), attempt: chat.attempts, error: message(error) });
+      if (error instanceof ClaudeError && error.temporary) {
+        await this.store.saveChat(chat.id, { status: 'pending', attempts: 0, retryMs: claudeRetryMs });
+        await this.reply(chat, 'delay', 'Пока не могу ответить: ' + message(error) + '. Просьбу помню и повторю сам, писать ещё раз не нужно.');
+        return;
+      }
       if (chat.attempts < 3) {
         await this.store.saveChat(chat.id, { status: 'pending', retryMs: 20000 * chat.attempts });
         return;
       }
-      const why = error instanceof ExecutionError ? 'Claude Code завершился с ошибкой. Возможно, исчерпан лимит подписки.' : message(error);
       await this.store.saveChat(chat.id, { status: 'ready', attempts: 0,
-        result: { reply: 'Не смог ответить: ' + why + ' Повторите просьбу позже.', code: '', actions: [], files: [], usd: 0 } });
+        result: { reply: 'Не смог ответить: ' + message(error) + '.', code: '', actions: [], files: [], usd: 0 } });
     }
   }
 
@@ -724,7 +730,11 @@ export class Orchestrator {
       if (!this.running || !await this.store.owns(job)) return;
       const run = await this.store.get(job.run_id);
       if (!run || stopped(run)) await this.store.finish(job);
-      else if ((transient(error) || error instanceof Conflict) && job.attempts < 5) await this.store.finish(job, backoff(job.attempts, error));
+      else if (error instanceof ClaudeError && error.temporary) {
+        await this.store.finish(job, claudeRetryMs);
+        await this.store.tx((db) => this.store.notify(db, run, 'claude-' + error.kind + '-' + run.round,
+          { message: 'Разработка ждёт: ' + message(error) + '. Продолжу сам, писать ничего не нужно.' }));
+      } else if ((transient(error) || error instanceof Conflict) && job.attempts < 5) await this.store.finish(job, backoff(job.attempts, error));
       else {
         let card: Card | undefined;
         try { card = await this.kaiten.card(run.cardId); } catch { /* persist stop locally */ }
@@ -773,7 +783,8 @@ export class Orchestrator {
           await db.query("UPDATE agent_executions SET ended_at=now(), outcome='interrupted' WHERE run_id=$1 AND ended_at IS NULL", [updated.id]);
           await db.query('INSERT INTO agent_executions (run_id, number, reserved_usd) VALUES ($1,$2,0)', [updated.id, number]);
         });
-        result = await this.runtime.develop(run, signal);
+        const discussion = this.history(await this.kaiten.comments(run.cardId)).filter((item) => item.from !== 'другой участник');
+        result = await this.runtime.develop(run, signal, discussion);
       }
       current = await this.verify(run, job, signal);
       run = current.live;
