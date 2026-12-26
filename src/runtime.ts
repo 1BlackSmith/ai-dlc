@@ -16,6 +16,9 @@ const processEnv = {
 const managed = process.env.AGENT_NAMESPACE ?? 'ai-dlc';
 const tools = 'Read,Edit,Write,Glob,Grep';
 const protectedFile = /(^|\/)(?:\.git(?:$|\/)|\.mcp\.json$|\.claude(?:$|\/)|CLAUDE\.md$|AGENTS\.md$|\.gitlab(?:-ci\.ya?ml$|\/)|\.github\/|\.env(?:\.|$)|Dockerfile(?:\.|$)|(?:docker-)?compose[^/]*\.ya?ml$|\.npmrc$|id_(?:rsa|ed25519)$|[^/]+\.(?:pem|key)$)/i;
+/** CI and container settings: answers may read them, development may not change them. */
+const deployFile = /(^|\/)(?:\.gitlab-ci\.ya?ml$|\.gitlab\/.+\.ya?ml$|\.github\/.+\.ya?ml$|Dockerfile(?:\.[\w-]+)?$|(?:docker-)?compose[^/]*\.ya?ml$)/i;
+export const readable = (path: string) => !protectedFile.test(path) || deployFile.test(path);
 const rawSecret = /(?:^|\W)(?:sk-ant-[A-Za-z0-9_-]{16,}|glpat-[\w-]{15,}|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----)/;
 const safeName = /^[a-f0-9-]{36}$/;
 
@@ -259,11 +262,11 @@ export class Runtime {
       '--no-local', '--no-recurse-submodules', ...options, '--', clone, repo], signal, true);
   }
 
-  /** Copies tracked files without Git data, secrets and CI settings. */
-  private async mirror(repo: string, target: string, signal: AbortSignal) {
+  /** Copies tracked files without Git data and secrets. CI settings are copied only for answers. */
+  private async mirror(repo: string, target: string, signal: AbortSignal, reading = false) {
     const tracked = (await this.git(repo, ['ls-files', '-z'], signal)).split('\0').filter(Boolean);
     for (const name of tracked) {
-      if (protectedFile.test(name)) continue;
+      if (reading ? !readable(name) : protectedFile.test(name)) continue;
       await copy(join(repo, name), join(target, name));
     }
   }
@@ -412,7 +415,7 @@ export class Runtime {
     for (const name of ['repo', 'files']) await mkdir(join(workspace, name), { recursive: true, mode: 0o700 });
     await mkdir(this.outbox(id), { mode: 0o700 });
     await this.clone(repo, source.clone, source.branch, signal, ['--depth', '1']);
-    await this.mirror(repo, join(workspace, 'repo'), signal);
+    await this.mirror(repo, join(workspace, 'repo'), signal, true);
     const files = await this.collect(join(workspace, 'files'), attachments);
     let prompt = JSON.stringify({ ...question, files, codeAvailable: Boolean(this.config.analysisImage), guidelines: await this.guidelines(repo) });
     let usd = 0;

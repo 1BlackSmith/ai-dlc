@@ -4,7 +4,7 @@ import { confirmed, parseAnswer, safeFile } from '../src/chat.js';
 import { ApiError, Kaiten, matchingMr } from '../src/api.js';
 import { board, columns, configureBoard, type Config } from '../src/config.js';
 import { allowedAt, allowedStart, assigned, command, commentAllowed, limitsText, logExcerpt, nextRound, redact, returned, revision, transition, type Card, type Run } from '../src/domain.js';
-import { changesFromStatus, claudeFailure, execute, ExecutionError, parseResult, Runtime } from '../src/runtime.js';
+import { changesFromStatus, claudeFailure, execute, ExecutionError, parseResult, readable, Runtime } from '../src/runtime.js';
 import { NativeClaude, sandboxProfile } from '../src/native-claude.js';
 
 configureBoard({ id: 10, spaceId: 1, columns: { ready: 11, work: 12, review: 13, test: 14, deploy: 15, done: 16 } });
@@ -72,6 +72,11 @@ test('the sign-in is renewed only shortly before it expires', async () => {
   await Promise.all([runtime.keepLogin(), runtime.keepLogin()]);
   await runtime.keepLogin();
   assert.equal(calls, 1);
+});
+
+test('answers can read deployment settings but not secrets', () => {
+  for (const path of ['src/a.ts', '.gitlab-ci.yml', '.gitlab/ci/deploy.yml', 'docker-compose.hermes.yml', 'apps/web/Dockerfile']) assert.equal(readable(path), true, path);
+  for (const path of ['.env', '.env.example', 'certs/server.key', '.npmrc', '.git/config', '.claude/settings.json', '.env.docker-compose.key']) assert.equal(readable(path), false, path);
 });
 
 test('commands are explicit and ignore bot, system, deleted and older comments', () => {
