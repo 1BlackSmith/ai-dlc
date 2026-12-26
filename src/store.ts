@@ -192,6 +192,11 @@ export class Store {
     return (await this.pool.query('SELECT * FROM agent_chats WHERE id=$1', [id])).rows[0];
   }
 
+  /** True while a comment on the card waits for its answer. */
+  async talking(card: number): Promise<boolean> {
+    return (await this.pool.query("SELECT 1 FROM agent_chats WHERE card_id=$1 AND status<>'done' LIMIT 1", [card])).rowCount === 1;
+  }
+
   /** The remaining subscription limits as of the last answer. */
   async lastLimits(): Promise<Run['limits']> {
     return (await this.pool.query(`SELECT result->'limits' AS limits FROM agent_chats

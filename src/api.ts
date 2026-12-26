@@ -236,6 +236,17 @@ export class GitLab {
     return pages((page) => this.call<CiJob[]>(this.project + '/pipelines/' + id + '/jobs?per_page=100&page=' + (page + 1)));
   }
 
+  /** True if branch pipelines cannot use the runners that deploy. */
+  async deployRunnerProtected(branch: string, job: string): Promise<boolean> {
+    const lint = await this.call<{ valid: boolean; merged_yaml?: string }>(this.project + '/ci/lint?content_ref=' + encodeURIComponent(branch));
+    const tags: unknown = lint.valid && lint.merged_yaml ? parse(lint.merged_yaml)?.[job]?.tags : undefined;
+    if (!Array.isArray(tags) || !tags.length) return false;
+    const runners = await pages((page) => this.call<Array<{ id: number }>>(this.project + '/runners?per_page=100&page=' + (page + 1)));
+    const details = await Promise.all(runners.map((item) => this.call<{ tag_list: string[]; access_level: string }>('/runners/' + item.id)));
+    const deploying = details.filter((item) => tags.every((tag) => item.tag_list.includes(tag)));
+    return deploying.length > 0 && deploying.every((item) => item.access_level === 'ref_protected');
+  }
+
   async assertDeployJob(sha: string, profile: DeploymentProfile) {
     const response = await this.call<{ valid: boolean; merged_yaml?: string }>(
       this.project + '/ci/lint?content_ref=' + encodeURIComponent(sha));

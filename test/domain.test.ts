@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { confirmed, parseAnswer, safeFile } from '../src/chat.js';
 import { ApiError, Kaiten, matchingMr } from '../src/api.js';
@@ -74,9 +77,37 @@ test('the sign-in is renewed only shortly before it expires', async () => {
   assert.equal(calls, 1);
 });
 
-test('answers can read deployment settings but not secrets', () => {
+test('deployment settings are readable, secrets are not', () => {
   for (const path of ['src/a.ts', '.gitlab-ci.yml', '.gitlab/ci/deploy.yml', 'docker-compose.hermes.yml', 'apps/web/Dockerfile']) assert.equal(readable(path), true, path);
   for (const path of ['.env', '.env.example', 'certs/server.key', '.npmrc', '.git/config', '.claude/settings.json', '.env.docker-compose.key']) assert.equal(readable(path), false, path);
+});
+
+test('a workspace made before the update does not delete deployment files, and their changes are listed', async () => {
+  const data = await mkdtemp(join(tmpdir(), 'ai-dlc-'));
+  try {
+    const signal = new AbortController().signal;
+    const runtime = new Runtime({ claudeExecutable: '/usr/bin/true', data } as unknown as Config);
+    const repo = join(data, run.id, 'repo');
+    const workspace = join(data, run.id, 'workspace');
+    await mkdir(repo, { recursive: true });
+    await mkdir(workspace);
+    await writeFile(join(repo, '.gitlab-ci.yml'), 'a: 1\n');
+    await writeFile(join(repo, 'a.ts'), '1\n');
+    const git = (...args: string[]) => execute(['git', '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd: repo });
+    await git('init', '-q');
+    await git('add', '--all');
+    await git('commit', '-qm', 'base');
+    const base = (await git('rev-parse', 'HEAD')).trim();
+    await writeFile(join(workspace, 'a.ts'), '2\n');
+    const first = (await runtime.prepareCommit({ ...run, base }, signal))!;
+    assert.deepEqual(await runtime.deployChanges({ ...run, base }, first, signal), []);
+    assert.match(await git('ls-files'), /\.gitlab-ci\.yml/);
+    await writeFile(join(workspace, '.gitlab-ci.yml'), 'a: 2\n');
+    const second = (await runtime.prepareCommit({ ...run, base, head: first }, signal))!;
+    assert.deepEqual(await runtime.deployChanges({ ...run, base }, second, signal), ['.gitlab-ci.yml']);
+  } finally {
+    await rm(data, { recursive: true, force: true });
+  }
 });
 
 test('commands are explicit and ignore bot, system, deleted and older comments', () => {
@@ -163,7 +194,8 @@ test('CLI result must be structured, successful and identify the expected sessio
 
 test('publish policy rejects protected paths, while retaining ordinary source changes', () => {
   assert.deepEqual(changesFromStatus(' M src/work.ts\0?? test/check.test.ts\0'), ['src/work.ts', 'test/check.test.ts']);
-  for (const path of ['.env', '.gitlab-ci.yml', '.claude/settings.json', 'docker-compose.yml', '../private', 'token.pem']) {
+  assert.deepEqual(changesFromStatus(' M .gitlab-ci.yml\0'), ['.gitlab-ci.yml']);
+  for (const path of ['.env', '.claude/settings.json', 'AGENTS.md', '../private', 'token.pem']) {
     assert.throws(() => changesFromStatus('?? ' + path + '\0'));
   }
   assert.equal(redact('glpat-example-123 sk-ant-oat01-test Bearer token123'), '[скрыто] [скрыто] [скрыто]');

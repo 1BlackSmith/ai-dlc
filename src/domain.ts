@@ -62,6 +62,8 @@ export interface Run {
   workspaceReady?: boolean;
   initialChecks?: 'passed' | 'failed';
   agentResult?: { summary: string; checked?: boolean };
+  /** CI, Dockerfile and Compose files changed by this branch. Only HITL may merge them. */
+  deployFiles?: string[];
   base?: string;
   pendingSha?: string;
   head?: string;
@@ -187,7 +189,7 @@ export function nextRound(run: Run, fresh: boolean, note?: string): Run {
   if (!fresh) return next;
   return {
     ...next, branch: 'ai/kaiten-' + run.cardId + '-' + run.id.slice(0, 8) + '-r' + round,
-    mr: undefined, head: undefined, base: undefined, workspaceReady: undefined, initialChecks: undefined,
+    mr: undefined, head: undefined, base: undefined, deployFiles: undefined, workspaceReady: undefined, initialChecks: undefined,
   };
 }
 

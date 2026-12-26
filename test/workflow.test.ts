@@ -129,7 +129,7 @@ test('auto mode merges, deploys, accepts rework in the same session and closes o
         return { reply: '', code: '', actions: [{ type: 'task', value: '' }], files: [], usd: 0.1 };
       },
       forget: async () => undefined,
-      prepareCommit: async () => sha,
+      prepareCommit: async () => sha, deployChanges: async () => [],
       remoteHead: async (run: Run) => pushes && !run.branch.endsWith('-r2') ? sha : undefined,
       push: async () => {
         if (pushes) return;
@@ -245,6 +245,21 @@ test('HITL merges only after the developer moves the card to deployment', async 
   live = { ...live, column_id: columns.deploy };
   await app['merge'](run, live, mr);
   assert.equal(accepted, 1);
+
+  // Deployment files are never merged automatically and never published to an open deployment runner.
+  let halted = '';
+  let isProtected = false;
+  Object.assign(app, { halt: async (_run: Run, _stage: string, why: string) => { halted = why; } });
+  await app['merge']({ ...run, mode: 'auto', deployFiles: ['.gitlab-ci.yml'] }, live, mr);
+  assert.equal(accepted, 1);
+  assert.match(halted, /\.gitlab-ci\.yml/);
+  Object.assign(app.config, { target: 'main', deployment: { environment: 'production', job: 'deploy' } });
+  Object.assign(app.gitlab, { deployRunnerProtected: async () => isProtected });
+  await assert.rejects(app['checkDeployFiles']({ ...run, mode: 'auto' }, ['Dockerfile']), /hitl/);
+  await assert.rejects(app['checkDeployFiles'](run, ['.gitlab-ci.yml']), /Protected/);
+  await app['checkDeployFiles'](run, ['Dockerfile']);
+  isProtected = true;
+  await app['checkDeployFiles'](run, ['.gitlab-ci.yml']);
   await app.store.pool.end();
 });
 
@@ -343,6 +358,19 @@ test('plain comments are answered at any stage and move, edit and drive the card
     assert.match(await ask('Начинай', act('start', 'hitl')), /В работе/);
     assert.equal((await run()).stage, 'queued');
     assert.equal(card.column_id, columns.work);
+    // Development does not start while a comment has no answer yet.
+    assert.equal(await store.talking(card.id), false);
+    say('Сначала спецификация');
+    await app['scan']();
+    assert.equal(await store.talking(card.id), true);
+    assert.equal(await store.claim(), undefined);
+    next = act('pause');
+    await app['converse']();
+    await app['talk']?.promise;
+    await app['converse']();
+    assert.equal((await run()).stage, 'paused');
+    await ask('Согласовано, делай', act('resume'));
+    assert.equal((await run()).stage, 'queued');
     await ask('Учти пустой ввод', act('task'));
     assert.match((await run()).feedback ?? '', /пустой ввод/);
 

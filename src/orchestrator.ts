@@ -10,7 +10,7 @@ import {
   revision, terminal, transition, workColumn,
   type Card, type Command, type Comment, type Kind, type Run, type Stage,
 } from './domain.js';
-import { ClaudeError, ExecutionError, Runtime } from './runtime.js';
+import { ciFile, ClaudeError, ExecutionError, Runtime } from './runtime.js';
 import { Conflict, Store, type Job, type Notice } from './store.js';
 
 const claudeRetryMs = 5 * 60000;
@@ -319,7 +319,9 @@ export class Orchestrator {
         }
         break;
       case 'start':
-        if (current.stage !== 'done' && cmd.mode !== current.mode) {
+        if (cmd.mode === 'auto' && current.stage !== 'done' && current.deployFiles?.length) {
+          report = 'Режим остаётся hitl: в ветке изменены файлы деплоя (' + current.deployFiles.join(', ') + '), их выкладку подтверждаете вы.';
+        } else if (current.stage !== 'done' && cmd.mode !== current.mode) {
           next.mode = cmd.mode;
           report = 'Режим изменён на ' + cmd.mode + '.';
         } else report = current.stage === 'done'
@@ -816,7 +818,9 @@ export class Orchestrator {
     if (!run.pendingSha) {
       const sha = await this.runtime.prepareCommit(run, signal);
       if (!sha) throw new Error('Проверки завершились, но нет изменений для MR');
-      run = await this.save(run, { ...run, pendingSha: sha }, job);
+      const deployFiles = await this.runtime.deployChanges(run, sha, signal);
+      await this.checkDeployFiles(run, deployFiles);
+      run = await this.save(run, { ...run, pendingSha: sha, deployFiles }, job);
     }
     const sha = run.pendingSha;
     if (!sha) throw new Error('Отсутствует SHA публикации');
@@ -839,13 +843,16 @@ export class Orchestrator {
     const next = transition({ ...run, head: sha, pendingSha: undefined, publishedAt: Date.now(),
       mr: { iid: mr.iid, url: mrUrl.href } }, 'review');
     await this.save(run, next, job, current.card, (localChecks ? 'Локальные проверки прошли.' : 'Изменения готовы, тесты выполняет пайплайн GitLab.') +
-      (run.initialChecks === 'failed' ? ' На базовой ревизии часть проверок падала.' : '') + '\nMR: ' + mrUrl.href +
+      (run.initialChecks === 'failed' ? ' На базовой ревизии часть проверок падала.' : '') +
+      (run.deployFiles?.length ? '\n**Изменены файлы деплоя:** ' + run.deployFiles.join(', ') + '. Они попадут в ' + this.config.target + ', только когда вы отправите карточку в «' + this.title(columns.deploy) + '».' : '') + '\nMR: ' + mrUrl.href +
       limitsText(run.limits, this.config.timeZone));
   }
 
   private async advance(run: Run, card: Card) {
     if (!allowedAt(run, card)) return;
     if (run.stage === 'queued') {
+      // An unanswered comment may ask for research or changes first, so development waits for the answer.
+      if (await this.store.talking(card.id)) return;
       if (run.mode === 'auto' && card.column_id !== columns.work) {
         const eligible = run.kind === 'initial' ? card.column_id === columns.ready :
           run.kind !== 'clarification' && Object.values<number>(columns).includes(card.column_id);
@@ -944,8 +951,25 @@ export class Orchestrator {
     await this.save(run, next, undefined, card, 'Тестирование обнаружило ошибки, исправляю. ' + failed);
   }
 
+  /** Deployment files change how production is released, so they need HITL and a runner closed to branches. */
+  private async checkDeployFiles(run: Run, paths: string[]) {
+    if (!paths.length) return;
+    if (run.mode !== 'hitl') {
+      throw new Error('Задаче нужны правки файлов деплоя (' + paths.join(', ') + '). Они разрешены только в режиме hitl: напишите «переведи в hitl и повтори».');
+    }
+    const job = this.config.deployment?.job;
+    if (paths.some(ciFile) && job && !await this.gitlab.deployRunnerProtected(this.config.target, job)) {
+      throw new Error('Изменены настройки CI, но раннер деплоя доступен любым веткам: новая версия могла бы выполниться на рабочем сервере до вашего согласия. ' +
+        'Включите у этого раннера в GitLab настройку «Protected».');
+    }
+  }
+
   private async merge(run: Run, card: Card, mr: MergeRequest) {
     if (mr.state !== 'merged') {
+      if (run.mode === 'auto' && run.deployFiles?.length) {
+        await this.halt(run, 'paused', 'В ветке изменены файлы деплоя (' + run.deployFiles.join(', ') + '). Их выкладывает только режим hitl.', card);
+        return;
+      }
       const pipeline = await this.gitlab.mrPipeline(mr.iid, run.head!);
       if (!pipeline || pipeline.id !== run.pipeline || pipeline.status !== 'success') {
         await this.halt(run, 'paused', 'Результат актуального CI изменился. Требуется сверка перед merge.', card);
